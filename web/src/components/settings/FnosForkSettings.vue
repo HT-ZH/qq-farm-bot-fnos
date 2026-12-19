@@ -20,7 +20,7 @@ import { fnosNormalizeStealRatio } from '@/utils/fnos-steal-ratio' // 在线期�
 import { fnosNormalizeQiongniangAuto } from '@/utils/fnos-qiongniang-auto'
 import { fnosNormalizeRanch } from '@/utils/fnos-ranch'
 import { gatewayPath } from '@/utils/gateway'
-const props = defineProps<{ accountId?: string | null, accountName?: string | null, section?: 'coop' | 'activity' }>()
+const props = defineProps<{ accountId?: string | null, accountName?: string | null, section?: 'coop' | 'activity', hideTitle?: boolean }>()
 const isCoop = computed(() => props.section === 'coop')
 const toast = useToastStore()
 
@@ -259,7 +259,7 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4">
-    <div class="flex items-center justify-between">
+    <div v-if="!hideTitle" class="flex items-center justify-between">
       <h3 class="flex items-center gap-2 text-lg text-gray-900 font-bold dark:text-gray-100">
         <span :class="isCoop ? 'i-carbon-user-multiple' : 'i-carbon-event'" class="text-lg" />
         {{ isCoop ? '大小号协作' : '活动设置' }}

@@ -313,7 +313,7 @@ const ranchFeedStages = [
             </div>
           </div>
           <p class="mt-3 text-xs text-gray-500 leading-relaxed dark:text-gray-400">
-            小号货架先等大号偷再收，加草按开关自动处理；活动相关开关在「设置 → 活动设置」。
+            小号货架先等大号偷再收，加草按开关自动处理；活动相关开关在「策略 → 活动设置」。
           </p>
         </section>
       </div>
