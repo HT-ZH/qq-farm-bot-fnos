@@ -6,6 +6,16 @@ import {
     normalizeAppstoreQimei36,
     resolveEnvAppstoreQimei36,
 } from './qimei-profile';
+import {
+    FileWxLoginDeviceStore,
+    getDefaultWxLoginDeviceFile,
+    isValidAppstoreGuid,
+} from './device-store';
+import type { WxLoginDevice, WxLoginDeviceStore } from './device-store';
+
+const { createModuleLogger } = require('../logger');
+
+const log = createModuleLogger('wx-login');
 
 const QR_CONNECT_URL = 'https://open.weixin.qq.com/connect/qrconnect';
 const QR_IMAGE_BASE = 'https://open.weixin.qq.com/connect/qrcode/';
@@ -35,6 +45,13 @@ export interface WxLoginSession {
     /** 设备 guid 是否已完成 subscribe 登记。 */
     guidRegistered?: boolean;
     oauthCode?: string;
+    /** 本会话绑定的账号 ID；为空表示新增账号的临时扫码任务。 */
+    accountId?: string;
+    /**
+     * 本会话设备的 subscribe 连接是否常驻：已绑定账号的设备为 true（不随会话结束释放）；
+     * 新增账号的临时设备在 confirm 后释放，绑定到新账号后才转为常驻。
+     */
+    persistentDevice?: boolean;
     openid?: string;
     nickname?: string;
     loginBuffer?: string;
@@ -44,6 +61,17 @@ export interface WxLoginServiceOptions {
     mintQimei36?: (guid: string) => Promise<string>;
     acquireSubscription?: (guid: string, qimei36: string) => Promise<void>;
     releaseSubscription?: (guid: string) => void;
+    /**
+     * 持久化设备标识存储。
+     * - 显式传入 store：使用该 store；
+     * - 显式传入 null：关闭持久化（每次扫码新 guid + 新 qimei36，会话结束释放订阅）；
+     * - 未传入但指定 deviceFilePath：使用该文件；
+     * - 都未传入：默认使用数据目录 wx-login-device.json；但若调用方注入了自定义
+     *   mintQimei36 / acquireSubscription / releaseSubscription（通常是单测），默认关闭持久化，
+     *   以免读写真实数据目录。
+     */
+    deviceStore?: WxLoginDeviceStore | null;
+    deviceFilePath?: string;
 }
 
 interface HttpResult {
@@ -185,6 +213,92 @@ async function fetchUserInfo(
         throw new Error(`Unable to obtain WeChat user info (HTTP ${response.status})`);
     }
     return JSON.parse(response.body.toString('utf8'));
+}
+
+const CALLBACK_DIAG_MAX_CHARS = 200;
+const CALLBACK_DIAG_KEYS = ['ret', 'code', 'errcode', 'errno', 'result', 'status', 'msg', 'message', 'errmsg', 'err_msg', 'reason', 'error'];
+
+
+/** code 字段只有是短整数错误码（如 -107、403）时才保留，其余 code 值视为凭据脱敏。 */
+function redactCodeValue(value: string): string {
+    const bare = value.replace(/^["']|["']$/g, '');
+    return /^-?\d{1,6}$/.test(bare) ? bare : '[REDACTED]';
+}
+
+/** 对诊断文本做兜底脱敏：去掉任何可能的凭据 / 设备标识值。 */
+export function redactCallbackDiagnostics(text: string): string {
+    let out = text;
+    // Cookie / Set-Cookie 整段抹掉
+    out = out.replace(/\b(set-cookie|cookie)\b\s*[:=]\s*[^\r\n]*/gi, '$1: [REDACTED]');
+    // URL / 表单 / 文本里的敏感参数：openid=..., guid=... 等
+    out = out.replace(/\b(oauth_?code|login_?buffer|access_?token|refresh_?token|set-cookie|cookie|openid|unionid|qimei36|qimei|guid|state|ticket|token)\b(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;,&"'<>]+)/gi, '$1$2[REDACTED]');
+    out = out.replace(/\bcode\b(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;,&"'<>]+)/gi, (_m, sep, value) => `code${sep}${redactCodeValue(value)}`);
+    // JSON 里的敏感字段："openid": "..."
+    out = out.replace(/("(?:oauth_?code|login_?buffer|access_?token|refresh_?token|set-cookie|cookie|openid|unionid|qimei36|qimei|guid|state|ticket|token)"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,\}\\]]+)/gi, '$1"[REDACTED]"');
+    out = out.replace(/("code"\s*:\s*)("(?:[^"\\\\]|\\\\.)*"|[^\s,\}\\]]+)/gi, (_m, prefix, value) => {
+        const kept = redactCodeValue(value);
+        return kept === '[REDACTED]' ? `${prefix}"[REDACTED]"` : `${prefix}${kept}`;
+    });
+    // 兜底：长十六进制串（guid / qimei36 / token 等）一律抹掉
+    out = out.replace(/\b[0-9a-f]{24,}\b/gi, '[REDACTED]');
+    return out;
+}
+
+function collectDiagFields(value: unknown, out: string[], prefix = '', depth = 0): void {
+    if (!value || typeof value !== 'object' || depth > 3) return;
+    if (Array.isArray(value)) {
+        for (const item of value.slice(0, 3)) collectDiagFields(item, out, prefix, depth + 1);
+        return;
+    }
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+        const lower = key.toLowerCase();
+        const name = prefix ? `${prefix}.${key}` : key;
+        if ((typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') && CALLBACK_DIAG_KEYS.includes(lower)) {
+            const text = String(v).trim();
+            if (text) out.push(`${name}=${text}`);
+        } else if (v && typeof v === 'object') {
+            collectDiagFields(v, out, name, depth + 1);
+        }
+    }
+}
+
+/**
+ * 从 pcyyb_oauth 错误响应体提取精简、脱敏的诊断摘要（<= 200 字符）。
+ * JSON：提取 ret/code/errcode/msg/message 等字段；其他：去 HTML 标签与换行后的纯文本。
+ */
+export function summarizeCallbackErrorBody(body: Buffer | string | undefined): string {
+    if (!body) return '';
+    const raw = (typeof body === 'string' ? body : body.toString('utf8')).trim();
+    if (!raw) return '';
+    let summary = '';
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+        try {
+            const fields: string[] = [];
+            collectDiagFields(JSON.parse(raw), fields);
+            summary = fields.join(', ');
+        } catch {
+            summary = '';
+        }
+    }
+    if (!summary) {
+        summary = raw
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+    summary = redactCallbackDiagnostics(summary).replace(/\s+/g, ' ').trim();
+    if (summary.length > CALLBACK_DIAG_MAX_CHARS) summary = `${summary.slice(0, CALLBACK_DIAG_MAX_CHARS - 1)}…`;
+    return summary;
+}
+
+/** 403 响应体是否明确表示设备未登记 / 设备标识失效（RC_NO_AUTH_ERR -107）。 */
+export function isDeviceAuthRejectedBody(body: Buffer | string | undefined): boolean {
+    if (!body) return false;
+    const raw = typeof body === 'string' ? body : body.toString('utf8');
+    return /RC_NO_AUTH_ERR/i.test(raw) || /(^|[^\d])-107([^\d]|$)/.test(raw);
 }
 
 /**
@@ -401,25 +515,280 @@ export async function resolveSessionQimei36(guid: string): Promise<string> {
     return minted.qimei36;
 }
 
+const PENDING_DEVICE_TTL_MS = 10 * 60_000;
+const PENDING_DEVICE_MAX = 64;
+
+interface PendingDevice {
+    guid: string;
+    qimei36: string;
+    expiresAt: number;
+    /** 创建扫码任务的面板用户（标准版多用户）；绑定时必须一致。 */
+    owner?: string;
+}
+
+export interface WxLoginQrSessionOptions {
+    /** 已有账号重新扫码时传入；为空表示新增账号，签发临时独立设备。 */
+    accountId?: string;
+}
+
 export class WxLoginService {
     private readonly mintQimei36Fn: (guid: string) => Promise<string>;
     private readonly acquireSubscriptionFn: (guid: string, qimei36: string) => Promise<void>;
     private readonly releaseSubscriptionFn: (guid: string) => void;
+    private readonly deviceStore: WxLoginDeviceStore | null;
+    /** 内存中的按账号设备（磁盘不可写时仍可在进程内复用）。 */
+    private readonly memoryDevices = new Map<string, WxLoginDevice>();
+    /** 内存中已删除/轮换、但磁盘可能仍残留的账号记录。 */
+    private readonly memoryDeleted = new Set<string>();
+    /** 新增账号临时扫码任务：taskId -> 本次签发的设备，等待账号创建成功后绑定。 */
+    private readonly pendingDevices = new Map<string, PendingDevice>();
+    /** 串行化设备解析与绑定，避免并发扫码 / 绑定互相覆盖。 */
+    private deviceLock: Promise<void> = Promise.resolve();
 
     constructor(options: WxLoginServiceOptions = {}) {
         this.mintQimei36Fn = options.mintQimei36 ?? resolveSessionQimei36;
         this.acquireSubscriptionFn = options.acquireSubscription ?? acquireAppstoreSubscription;
         this.releaseSubscriptionFn = options.releaseSubscription ?? releaseAppstoreSubscription;
+        if (options.deviceStore !== undefined) {
+            this.deviceStore = options.deviceStore;
+        } else if (options.deviceFilePath) {
+            this.deviceStore = new FileWxLoginDeviceStore(options.deviceFilePath);
+        } else if (options.mintQimei36 || options.acquireSubscription || options.releaseSubscription) {
+            this.deviceStore = null;
+        } else {
+            this.deviceStore = new FileWxLoginDeviceStore(getDefaultWxLoginDeviceFile());
+        }
+        if (this.deviceStore && !(options.mintQimei36 || options.acquireSubscription || options.releaseSubscription)) {
+            registerDefaultService(this);
+        }
     }
 
-    async createQrSession(): Promise<{ session: WxLoginSession; qr: Buffer }> {
-        const cookies = new Map<string, string>();
-        const state = newAppstoreGuid();
-        const qimei36 = normalizeAppstoreQimei36(await this.mintQimei36Fn(state));
+    private async withDeviceLock<T>(fn: () => Promise<T>): Promise<T> {
+        const previous = this.deviceLock;
+        let release!: () => void;
+        this.deviceLock = new Promise<void>(resolve => { release = resolve; });
+        await previous;
+        try {
+            return await fn();
+        } finally {
+            release();
+        }
+    }
+
+    private static isValidDevice(device: WxLoginDevice | undefined | null): device is WxLoginDevice {
+        return !!device && isValidAppstoreGuid(device.guid) && isPCAppstoreQimei36(normalizeAppstoreQimei36(device.qimei36));
+    }
+
+    private static normalizeDevice(device: WxLoginDevice): WxLoginDevice {
+        return { guid: device.guid.toLowerCase(), qimei36: normalizeAppstoreQimei36(device.qimei36), updatedAt: device.updatedAt };
+    }
+
+    /** 读取某账号绑定的合法设备。 */
+    private loadAccountDevice(accountId: string): WxLoginDevice | null {
+        if (!this.deviceStore) return null;
+        let device = this.memoryDevices.get(accountId);
+        if (!device && !this.memoryDeleted.has(accountId)) {
+            try {
+                device = this.deviceStore.get(accountId);
+            } catch (error: any) {
+                log.warn('failed to read persisted wx-login device, a new device will be issued', { error: error?.message || String(error) });
+                device = undefined;
+            }
+        }
+        if (!WxLoginService.isValidDevice(device)) return null;
+        // 防御：若同一个 guid 同时出现在其他账号名下，视为非法，重新签发。
+        const guid = device.guid.toLowerCase();
+        for (const [otherId, other] of this.listAccountDevices()) {
+            if (otherId !== accountId && other.guid?.toLowerCase() === guid) {
+                log.warn('wx-login device guid is shared by multiple accounts, issuing a new device for this account', { accountId });
+                return null;
+            }
+        }
+        return WxLoginService.normalizeDevice(device);
+    }
+
+    private listAccountDevices(): Array<[string, WxLoginDevice]> {
+        const merged = new Map<string, WxLoginDevice>();
+        if (this.deviceStore?.entries) {
+            try {
+                for (const [id, d] of this.deviceStore.entries()) merged.set(id, d);
+            } catch { /* ignore */ }
+        }
+        for (const id of this.memoryDeleted) merged.delete(id);
+        for (const [id, d] of this.memoryDevices) merged.set(id, d);
+        return Array.from(merged);
+    }
+
+    private persistAccountDevice(accountId: string, device: WxLoginDevice): void {
+        this.memoryDevices.set(accountId, { ...device });
+        this.memoryDeleted.delete(accountId);
+        if (!this.deviceStore) return;
+        try {
+            this.deviceStore.set(accountId, { ...device, updatedAt: new Date().toISOString() });
+        } catch (error: any) {
+            // 写盘失败不阻断登录流程，进程内继续复用内存中的设备。
+            log.warn('failed to persist wx-login device, reusing it in memory only', { accountId, error: error?.message || String(error) });
+        }
+    }
+
+    private removeAccountDevice(accountId: string): WxLoginDevice | undefined {
+        const existing = this.memoryDevices.get(accountId) ?? (() => {
+            try { return this.deviceStore?.get(accountId); } catch { return undefined; }
+        })();
+        this.memoryDevices.delete(accountId);
+        this.memoryDeleted.add(accountId);
+        if (this.deviceStore) {
+            try {
+                this.deviceStore.delete(accountId);
+            } catch (error: any) {
+                log.warn('failed to remove persisted wx-login device', { accountId, error: error?.message || String(error) });
+            }
+        }
+        return existing;
+    }
+
+    private releaseQuietly(guid: string | undefined): void {
+        if (!guid) return;
+        try {
+            this.releaseSubscriptionFn(guid);
+        } catch { /* ignore */ }
+    }
+
+    /**
+     * 故障自愈轮换：只清除当前账号的设备记录并关闭它自己的订阅（guid 未被其他账号使用时），
+     * 不影响其他账号；下次该账号扫码重新签发。
+     */
+    private rotateAccountDevice(session: WxLoginSession, reason: string): void {
+        const accountId = session.accountId;
+        const guid = session.state;
+        if (!this.deviceStore || !accountId || !guid) return;
+        const current = this.loadAccountDevice(accountId);
+        if (current && current.guid !== guid) return;
+        this.removeAccountDevice(accountId);
+        const usedElsewhere = this.listAccountDevices().some(([, d]) => d.guid?.toLowerCase() === guid);
+        if (!usedElsewhere) this.releaseQuietly(guid);
+        log.warn('rotated wx-login device for account, a new guid + qimei36 will be issued on its next QR login', { accountId, reason });
+    }
+
+    private async issueNewDevice(excludeGuids: Set<string> = new Set()): Promise<{ guid: string; qimei36: string }> {
+        let guid = newAppstoreGuid();
+        for (let i = 0; i < 5 && excludeGuids.has(guid); i++) guid = newAppstoreGuid();
+        const qimei36 = normalizeAppstoreQimei36(await this.mintQimei36Fn(guid));
         if (!isPCAppstoreQimei36(qimei36)) {
             throw new Error(`Invalid PC qimei36 issued for session: ${qimei36 || '(empty)'}`);
         }
-        await this.acquireSubscriptionFn(state, qimei36);
+        return { guid, qimei36 };
+    }
+
+    private knownGuids(): Set<string> {
+        const guids = new Set<string>();
+        for (const [, d] of this.listAccountDevices()) if (d.guid) guids.add(d.guid.toLowerCase());
+        for (const p of this.pendingDevices.values()) guids.add(p.guid);
+        return guids;
+    }
+
+    /**
+     * 解析本次扫码使用的 guid + qimei36：
+     * - 未启用持久化：保持旧行为，每次新 guid + 新 qimei36；
+     * - 带 accountId：复用该账号绑定的合法设备，否则为该账号签发并保存新设备；
+     * - 不带 accountId（新增账号）：签发临时独立设备，绝不复用其他账号的设备，账号创建成功后再绑定；
+     * - 配置 YYB_APPSTORE_QIMEI36 时，qimei36 继续以环境变量为准。
+     */
+    private async resolveSessionDevice(accountId?: string): Promise<{ guid: string; qimei36: string; persistent: boolean; accountId?: string }> {
+        if (!this.deviceStore) {
+            const fresh = await this.issueNewDevice();
+            return { ...fresh, persistent: false };
+        }
+        return this.withDeviceLock(async () => {
+            const envQimei = resolveEnvAppstoreQimei36();
+            if (accountId) {
+                const persisted = this.loadAccountDevice(accountId);
+                if (persisted) {
+                    return { guid: persisted.guid, qimei36: envQimei || persisted.qimei36, persistent: true, accountId };
+                }
+                const fresh = await this.issueNewDevice(this.knownGuids());
+                this.persistAccountDevice(accountId, fresh);
+                return { guid: fresh.guid, qimei36: envQimei || fresh.qimei36, persistent: true, accountId };
+            }
+            const fresh = await this.issueNewDevice(this.knownGuids());
+            return { guid: fresh.guid, qimei36: envQimei || fresh.qimei36, persistent: false };
+        });
+    }
+
+    private prunePendingDevices(): void {
+        const now = Date.now();
+        for (const [taskId, pending] of this.pendingDevices) {
+            if (pending.expiresAt <= now) this.pendingDevices.delete(taskId);
+        }
+        while (this.pendingDevices.size > PENDING_DEVICE_MAX) {
+            const oldest = this.pendingDevices.keys().next().value;
+            if (oldest === undefined) break;
+            this.pendingDevices.delete(oldest);
+        }
+    }
+
+    /** 新增账号扫码取到 code 后，短时记住 taskId -> 设备，供随后创建账号成功时绑定。 */
+    rememberPendingDevice(taskId: string, session: WxLoginSession, owner?: string): void {
+        if (!this.deviceStore || !taskId || session.accountId || !session.state || !session.qimei36) return;
+        const qimei36 = normalizeAppstoreQimei36(session.qimei36);
+        if (!isValidAppstoreGuid(session.state) || !isPCAppstoreQimei36(qimei36)) return;
+        this.prunePendingDevices();
+        this.pendingDevices.set(taskId, { guid: session.state.toLowerCase(), qimei36, expiresAt: Date.now() + PENDING_DEVICE_TTL_MS, owner: owner || undefined });
+    }
+
+    /**
+     * 把新增账号扫码任务签发的设备绑定到新建（或按备注重新登录命中）的账号。
+     * 返回是否绑定成功；任务不存在 / 已过期返回 false。
+     */
+    async bindPendingDevice(taskId: string, accountId: string, owner?: string): Promise<boolean> {
+        if (!this.deviceStore || !taskId || !accountId) return false;
+        return this.withDeviceLock(async () => {
+            this.prunePendingDevices();
+            const pending = this.pendingDevices.get(taskId);
+            if (!pending) return false;
+            if (pending.owner && pending.owner !== (owner || '')) return false;
+            this.pendingDevices.delete(taskId);
+            const previous = this.loadAccountDevice(accountId);
+            this.persistAccountDevice(accountId, { guid: pending.guid, qimei36: pending.qimei36 });
+            if (previous && previous.guid !== pending.guid) {
+                const usedElsewhere = this.listAccountDevices().some(([id, d]) => id !== accountId && d.guid?.toLowerCase() === previous.guid);
+                if (!usedElsewhere) this.releaseQuietly(previous.guid);
+            }
+            try {
+                // 绑定成功后转为该账号的常驻订阅。
+                await this.acquireSubscriptionFn(pending.guid, pending.qimei36);
+            } catch (error: any) {
+                log.warn('failed to keep wx-login subscription for newly bound account device', { accountId, error: error?.message || String(error) });
+            }
+            return true;
+        });
+    }
+
+    /** 删除账号时调用：删除该账号的设备绑定并释放它自己的订阅连接。 */
+    forgetAccountDevice(accountId: string): void {
+        if (!accountId) return;
+        const existing = this.removeAccountDevice(String(accountId));
+        const guid = existing?.guid?.toLowerCase();
+        if (guid && !this.listAccountDevices().some(([, d]) => d.guid?.toLowerCase() === guid)) {
+            this.releaseQuietly(guid);
+        }
+    }
+
+    async createQrSession(options: WxLoginQrSessionOptions = {}): Promise<{ session: WxLoginSession; qr: Buffer }> {
+        const cookies = new Map<string, string>();
+        const requestedAccountId = String(options.accountId || '').trim() || undefined;
+        const device = await this.resolveSessionDevice(requestedAccountId);
+        const state = device.guid;
+        const qimei36 = device.qimei36;
+        if (!isPCAppstoreQimei36(qimei36)) {
+            throw new Error(`Invalid PC qimei36 issued for session: ${qimei36 || '(empty)'}`);
+        }
+        try {
+            await this.acquireSubscriptionFn(state, qimei36);
+        } catch (error) {
+            if (device.persistent) this.rotateAccountDevice({ cookies, uuid: '', state, accountId: device.accountId }, 'subscribe registration failed');
+            throw error;
+        }
         const params = new URLSearchParams({
             appid: OAUTH_APP_ID,
             redirect_uri: `${CALLBACK_URL}?login_type=WX`,
@@ -440,7 +809,7 @@ export class WxLoginService {
         if (!uuid) throw new Error('Unable to parse the WeChat QR session');
         const qr = await request(`${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, cookies);
         if (qr.status < 200 || qr.status >= 300) throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
-        return { session: { cookies, uuid, state, guidRegistered: true, qimei36 }, qr: qr.body };
+        return { session: { cookies, uuid, state, guidRegistered: true, qimei36, persistentDevice: device.persistent, accountId: device.accountId }, qr: qr.body };
     }
 
     async poll(session: WxLoginSession): Promise<ScanStatus> {
@@ -476,14 +845,19 @@ export class WxLoginService {
         session.qimei36 = qimei36;
         // guid 未登记时补建订阅守护（诊断脚本直连 confirm 等场景）。
         if (session.guidRegistered !== true) {
-            await this.acquireSubscriptionFn(session.state, qimei36);
+            try {
+                await this.acquireSubscriptionFn(session.state, qimei36);
+            } catch (error) {
+                if (session.persistentDevice) this.rotateAccountDevice(session, 'subscribe registration failed');
+                throw error;
+            }
             session.guidRegistered = true;
         }
         try {
             return await this.exchangeCallback(session, qimei36);
         } finally {
-            // 回调完成后释放该 guid 的订阅守护。
-            this.releaseSubscriptionFn(session.state);
+            // 回调完成后释放该 guid 的订阅守护；已绑定账号设备的订阅常驻复用（心跳 + 自动重连），不随单个会话结束断开。
+            if (!session.persistentDevice) this.releaseSubscriptionFn(session.state);
         }
     }
 
@@ -496,7 +870,16 @@ export class WxLoginService {
                 Cookie: `guid=${session.state}; qimei36=${qimei36}`,
             },
         });
-        if (callback.status < 200 || callback.status >= 400) throw new Error(`WeChat authorization callback failed (HTTP ${callback.status})`);
+        if (callback.status < 200 || callback.status >= 400) {
+            const summary = summarizeCallbackErrorBody(callback.body);
+            log.warn('WeChat authorization callback rejected by pcyyb_oauth', { status: callback.status, summary: summary || '(empty body)' });
+            if (callback.status === 403 && session.persistentDevice && isDeviceAuthRejectedBody(callback.body)) {
+                this.rotateAccountDevice(session, 'pcyyb_oauth 403 RC_NO_AUTH_ERR');
+            }
+            throw new Error(summary
+                ? `WeChat authorization callback failed (HTTP ${callback.status}: ${summary})`
+                : `WeChat authorization callback failed (HTTP ${callback.status})`);
+        }
         const nickname = extractNickname(callback.body);
         const openid = requiredCookie(session.cookies, 'openid');
         const accessToken = requiredCookie(session.cookies, 'accesstoken');
@@ -537,6 +920,32 @@ export class WxLoginService {
         session.openid = undefined;
         session.nickname = undefined;
         session.loginBuffer = undefined;
-        if (session.state) this.releaseSubscriptionFn(session.state);
+        // 已绑定账号设备的订阅连接常驻，避免并发扫码 / 后续扫码被断开。
+        if (session.state && !session.persistentDevice) this.releaseSubscriptionFn(session.state);
+    }
+}
+
+// ===== 默认服务实例登记：供删除账号等非路由代码清理设备绑定 =====
+const defaultServices = new Set<WxLoginService>();
+
+function registerDefaultService(service: WxLoginService): void {
+    defaultServices.add(service);
+}
+
+/**
+ * 删除账号时清理其微信扫码设备绑定并释放订阅。
+ * 若 wx-login 路由尚未创建默认服务实例，则直接清理默认设备文件。
+ */
+export function forgetWxLoginAccountDevice(accountId: unknown): void {
+    const id = String(accountId ?? '').trim();
+    if (!id) return;
+    try {
+        if (defaultServices.size === 0) {
+            new FileWxLoginDeviceStore(getDefaultWxLoginDeviceFile()).delete(id);
+            return;
+        }
+        for (const service of defaultServices) service.forgetAccountDevice(id);
+    } catch (error: any) {
+        log.warn('failed to clean up wx-login device for deleted account', { accountId: id, error: error?.message || String(error) });
     }
 }
