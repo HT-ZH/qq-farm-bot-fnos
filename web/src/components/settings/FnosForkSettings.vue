@@ -329,7 +329,7 @@ onMounted(() => {
                 川蜀纪行
               </h4>
               <p class="mt-0.5 text-xs text-gray-500 leading-relaxed dark:text-gray-400">
-                自动领取初始道具和通行证奖励，并在宠物空闲时放置食物与玩具出发旅行。
+                自动领取初始道具、返程结算奖励与通行证奖励，并在宠物空闲时自动放置食物（有玩具时一并放置）出发旅行。
               </p>
             </div>
           </div>
