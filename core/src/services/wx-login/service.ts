@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import type { RawData } from 'ws';
 import { getNativeWxLoginCode } from './native-protocol';
 import {
     isPCAppstoreQimei36,
@@ -32,6 +34,19 @@ const OAUTH_APP_ID = 'wxd44977328b36e647';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0 CefView/1.0 (Windows; en-us) YYBAppClient/5.10.7600.6722 Safari/537.36';
 const LOGIN_BUFFER_ACCESS_KEY = 'wgrdg373hy26ww2';
 const APPSTORE_SUBSCRIBE_URL = 'wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe';
+
+/** 订阅通道地址；仅本地回环测试时通过 YYB_APPSTORE_SUBSCRIBE_URL 指向测试服务器。 */
+function appstoreSubscribeUrl(): string {
+    return String(process.env.YYB_APPSTORE_SUBSCRIBE_URL || '').trim() || APPSTORE_SUBSCRIBE_URL;
+}
+
+/** ws 消息数据（Buffer / ArrayBuffer / Buffer[]）统一转 UTF-8 字符串。 */
+function wsDataToString(data: RawData): string {
+    if (typeof data === 'string') return data;
+    if (Buffer.isBuffer(data)) return data.toString('utf8');
+    if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+    return Buffer.from(data as ArrayBuffer).toString('utf8');
+}
 
 export type ScanStatus = 'waiting' | 'scanned' | 'authorized' | 'cancelled' | 'expired';
 
@@ -380,9 +395,19 @@ function appstoreAttributePayload(guid: string, qimei36: string): string {
 
 function stopSubscription(sub: AppstoreSubscription): void {
     sub.closed = true;
-    if (sub.reconnectTimer) clearTimeout(sub.reconnectTimer);
-    if (sub.pingTimer) clearInterval(sub.pingTimer);
-    try { sub.socket.close(); } catch { /* ignore */ }
+    sub.connected = false;
+    if (sub.reconnectTimer) { clearTimeout(sub.reconnectTimer); sub.reconnectTimer = undefined; }
+    if (sub.pingTimer) { clearInterval(sub.pingTimer); sub.pingTimer = undefined; }
+    const ws = sub.socket;
+    if (!ws) return;
+    try {
+        // 连接尚未建立时 close() 会触发 error，先挂一个空监听避免未处理异常。
+        ws.on('error', () => { /* ignore */ });
+        if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
+        else if (ws.readyState !== WebSocket.CLOSED) ws.close();
+    } catch {
+        try { ws.terminate(); } catch { /* ignore */ }
+    }
 }
 
 /** 建立一条订阅连接：握手 → type=1 登记 → 启动心跳。成功 resolve 已就绪的订阅。 */
@@ -394,30 +419,43 @@ async function connectSubscription(guid: string, qimei36: string): Promise<Appst
 }
 
 async function openSubscriptionSession(sub: AppstoreSubscription): Promise<void> {
-    const ws = new WebSocket(APPSTORE_SUBSCRIBE_URL, { headers: { 'user-agent': USER_AGENT } } as any);
+    const ws = new WebSocket(appstoreSubscribeUrl(), { headers: { 'user-agent': USER_AGENT } });
     sub.socket = ws;
     await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('subscribe handshake timed out')), 15_000);
-        ws.addEventListener('open', () => {
+        let settled = false;
+        const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('subscribe handshake timed out'));
+        }, 15_000);
+        ws.on('open', () => {
             // 官方 AndrowsSvr 登记帧：type=1 + qimei36，服务器回 {"Ret":0,"Msg":"ok"}。
             ws.send(JSON.stringify({ guid: sub.guid, type: 1, qimei36: sub.qimei36 }));
         });
-        ws.addEventListener('message', event => {
-            const data = typeof event.data === 'string' ? event.data : String(event.data);
-            if (data.includes('"Ret":0') || data.includes('"ret":0')) {
+        ws.on('message', (data: RawData) => {
+            const text = wsDataToString(data);
+            if (!settled && (text.includes('"Ret":0') || text.includes('"ret":0'))) {
+                settled = true;
                 clearTimeout(timeout);
                 sub.connected = true;
                 sub.backoffMs = 1000;
                 resolve();
             }
         });
-        ws.addEventListener('error', () => {
+        ws.on('error', () => {
             clearTimeout(timeout);
-            reject(new Error('subscribe handshake failed'));
+            if (!settled) {
+                settled = true;
+                reject(new Error('subscribe handshake failed'));
+            }
         });
-        ws.addEventListener('close', () => {
+        ws.on('close', () => {
             sub.connected = false;
             clearTimeout(timeout);
+            if (!settled) {
+                settled = true;
+                reject(new Error('subscribe connection closed before registration'));
+            }
             scheduleReconnect(sub);
         });
     });
@@ -442,10 +480,17 @@ function startPingLoop(sub: AppstoreSubscription): void {
     if (sub.pingTimer) clearInterval(sub.pingTimer);
     sub.pingTimer = setInterval(() => {
         if (!sub.connected) return;
+        const ws = sub.socket;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            sub.connected = false;
+            return;
+        }
+        // 心跳：WS Ping 控制帧（payload type=2）+ type=5 设备属性上报帧。
         try {
-            // 心跳：WS Ping 帧（payload type=2）+ type=5 设备属性上报帧。
-            (sub.socket as any).ping(JSON.stringify({ guid: sub.guid, type: 2 }));
-            sub.socket.send(appstoreAttributePayload(sub.guid, sub.qimei36));
+            ws.ping(JSON.stringify({ guid: sub.guid, type: 2 }));
+        } catch { /* ping 失败不影响属性上报，断线由 close 事件处理 */ }
+        try {
+            ws.send(appstoreAttributePayload(sub.guid, sub.qimei36));
             sub.lastPingAt = Date.now();
         } catch {
             sub.connected = false;
@@ -873,9 +918,8 @@ export class WxLoginService {
         if (callback.status < 200 || callback.status >= 400) {
             const summary = summarizeCallbackErrorBody(callback.body);
             log.warn('WeChat authorization callback rejected by pcyyb_oauth', { status: callback.status, summary: summary || '(empty body)' });
-            if (callback.status === 403 && session.persistentDevice && isDeviceAuthRejectedBody(callback.body)) {
-                this.rotateAccountDevice(session, 'pcyyb_oauth 403 RC_NO_AUTH_ERR');
-            }
+            // 注意：403 -107 / RC_NO_AUTH_ERR 常见于微信号级临时频控，不据此轮换账号绑定的设备，
+            // 否则每次重试都会变成一台「新电脑」。仅订阅登记失败时才自愈轮换。
             throw new Error(summary
                 ? `WeChat authorization callback failed (HTTP ${callback.status}: ${summary})`
                 : `WeChat authorization callback failed (HTTP ${callback.status})`);
@@ -949,3 +993,10 @@ export function forgetWxLoginAccountDevice(accountId: unknown): void {
         log.warn('failed to clean up wx-login device for deleted account', { accountId: id, error: error?.message || String(error) });
     }
 }
+
+/** 仅供单测：直接登记 / 释放订阅守护（走真实 ws 连接）。 */
+export const __subscriptionTestHooks = {
+    acquire: acquireAppstoreSubscription,
+    release: releaseAppstoreSubscription,
+    pingIntervalMs: APPSTORE_PING_INTERVAL_MS,
+};

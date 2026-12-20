@@ -203,31 +203,50 @@ test('pending binding: owner mismatch is rejected (multi-user)', async () => {
     }
 });
 
-test('per-account rotation: subscribe failure or 403 RC_NO_AUTH_ERR rotates only that account', async () => {
+test('per-account rotation: subscribe failure rotates only that account', async () => {
     const originalFetch = global.fetch;
     const g1 = '1'.repeat(32);
     const g2 = '2'.repeat(32);
     const store = memoryStore({ 1: { guid: g1, qimei36: stubPcQimei36(g1) }, 2: { guid: g2, qimei36: stubPcQimei36(g2) } });
-    let failGuid = g1;
-    const { service, released } = makeService(store, { acquireFail: guid => guid === failGuid });
+    const { service, released } = makeService(store, { acquireFail: guid => guid === g1 });
     try {
         await assert.rejects(service.createQrSession({ accountId: '1' }), /subscribe handshake failed/);
         assert.equal(store.get('1'), undefined);
         assert.equal(store.get('2').guid, g2);
         assert.deepEqual(released, [g1]);
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
 
-        failGuid = '';
-        for (const [body, rotated] of [['{"ret":-107,"msg":"RC_NO_AUTH_ERR"}', true], ['Forbidden', false]]) {
-            store.set('2', { guid: g2, qimei36: stubPcQimei36(g2) });
-            store.set('3', { guid: g1, qimei36: stubPcQimei36(g1) });
+test('403 with -107 / RC_NO_AUTH_ERR keeps the account device binding (no rotation) and reports sanitized diagnostics', async () => {
+    const originalFetch = global.fetch;
+    const g1 = '1'.repeat(32);
+    const g2 = '2'.repeat(32);
+    const store = memoryStore({ 2: { guid: g2, qimei36: stubPcQimei36(g2) }, 3: { guid: g1, qimei36: stubPcQimei36(g1) } });
+    const { service, released } = makeService(store);
+    try {
+        for (const body of ['{"ret":-107,"msg":"RC_NO_AUTH_ERR"}', '{"code":-107,"msg":"RC_NO_AUTH_ERR"}', 'Forbidden']) {
             released.length = 0;
             qrFetch([{ status: 403, body }]);
             const session = { cookies: new Map(), uuid: 'u', state: g2, qimei36: stubPcQimei36(g2), guidRegistered: true, persistentDevice: true, accountId: '2', oauthCode: 'oauth-code' };
-            await assert.rejects(service.confirm(session), /WeChat authorization callback failed \(HTTP 403/);
-            assert.equal(store.get('2') === undefined, rotated, `body=${body}`);
+            await assert.rejects(service.confirm(session), err => {
+                if (body.includes('-107')) {
+                    assert.equal(err.message, `HTTP 403: ${body.includes('ret') ? 'ret' : 'code'}=-107, msg=RC_NO_AUTH_ERR`.replace(/^/, 'WeChat authorization callback failed (').concat(')'));
+                } else {
+                    assert.equal(err.message, 'WeChat authorization callback failed (HTTP 403: Forbidden)');
+                }
+                return true;
+            });
+            assert.equal(store.get('2').guid, g2, `binding kept for body=${body}`);
             assert.equal(store.get('3').guid, g1, 'other account untouched');
-            assert.deepEqual(released, rotated ? [g2] : []);
+            assert.deepEqual(released, [], 'subscription of the bound device is not released');
         }
+
+        // 下次该账号扫码仍复用原 guid
+        qrFetch([QR_PAGE, 'jpeg']);
+        const again = await service.createQrSession({ accountId: '2' });
+        assert.equal(again.session.state, g2);
     } finally {
         global.fetch = originalFetch;
     }
@@ -353,5 +372,56 @@ test('callback 403 error message and warn log carry the sanitized reason', async
         });
     } finally {
         global.fetch = originalFetch;
+    }
+});
+
+test('ws subscription heartbeat sends ping control frame (type=2) and type=5 attribute frame over a local loopback server', async (t) => {
+    const { WebSocketServer } = require('ws');
+    const { __subscriptionTestHooks } = require('../dist/services/wx-login/service');
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise(resolve => wss.once('listening', resolve));
+    const port = wss.address().port;
+    const received = [];
+    const pings = [];
+    let userAgent = '';
+    wss.on('connection', (socket, req) => {
+        userAgent = String(req.headers['user-agent'] || '');
+        socket.on('message', (data) => {
+            const text = data.toString('utf8');
+            received.push(text);
+            if (text.includes('"type":1')) socket.send(Buffer.from('{"Ret":0,"Msg":"ok"}'));
+        });
+        socket.on('ping', data => { pings.push(data.toString('utf8')); });
+    });
+    const originalUrl = process.env.YYB_APPSTORE_SUBSCRIBE_URL;
+    process.env.YYB_APPSTORE_SUBSCRIBE_URL = `ws://127.0.0.1:${port}/pcyyb/subscribe`;
+    const guid = 'c'.repeat(32);
+    try {
+        t.mock.timers.enable({ apis: ['setInterval'] });
+        await __subscriptionTestHooks.acquire(guid, stubPcQimei36(guid));
+        assert.equal(received.length, 1);
+        assert.deepEqual(JSON.parse(received[0]), { guid, type: 1, qimei36: stubPcQimei36(guid) });
+        assert.match(userAgent, /YYBAppClient\//);
+
+        t.mock.timers.tick(__subscriptionTestHooks.pingIntervalMs);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        assert.deepEqual(pings, [JSON.stringify({ guid, type: 2 })], 'ping control frame sent');
+        assert.equal(received.length, 2, 'type=5 attribute frame sent after ping');
+        const attr = JSON.parse(received[1]);
+        assert.equal(attr.type, 5);
+        assert.equal(attr.guid, guid);
+        assert.equal(attr.attr.env_info.qimei, stubPcQimei36(guid));
+
+        t.mock.timers.reset();
+        __subscriptionTestHooks.release(guid);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        assert.equal(wss.clients.size, 0, 'release closes the ws connection');
+    } finally {
+        t.mock.timers.reset();
+        __subscriptionTestHooks.release(guid);
+        if (originalUrl === undefined) delete process.env.YYB_APPSTORE_SUBSCRIBE_URL;
+        else process.env.YYB_APPSTORE_SUBSCRIBE_URL = originalUrl;
+        for (const c of wss.clients) c.terminate();
+        await new Promise(resolve => wss.close(resolve));
     }
 });
