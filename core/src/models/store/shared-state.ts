@@ -71,6 +71,7 @@ const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
         friend_help: true,
         friend_bad: true,
         friend_rabbit: true,
+        friend_golden_bug: false,
         friend_help_protect_dog_ignore_exp_limit: true,
         task: true,
         fertilizer_gift: false,
@@ -147,6 +148,7 @@ const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
     autoAcceptHarvestStealHarvest: 8,
     autoAcceptHarvestStealSteal: 1,
     travelAuto: true,
+    travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 },
 };
 
 const ALLOWED_AUTOMATION_KEYS: Set<string> = new Set(Object.keys(DEFAULT_ACCOUNT_CONFIG.automation));
@@ -379,6 +381,7 @@ function cloneAccountConfig(base: Partial<AccountConfig> = DEFAULT_ACCOUNT_CONFI
             ? { fnosSolar: require('../../services/fnos-solar-auto').normalizeFnosSolar(base.fnosSolar) }
             : {}),
         travelAuto: base.travelAuto !== false,
+        travelDepart: require('../../services/travel-activity').normalizeTravelDepart(base.travelDepart),
     };
 }
 
@@ -583,6 +586,9 @@ function normalizeAccountConfig(input: unknown, fallback: AccountConfig = accoun
     if (src.travelAuto !== undefined && src.travelAuto !== null) {
         cfg.travelAuto = !!src.travelAuto;
     }
+    if (src.travelDepart !== undefined && src.travelDepart !== null) {
+        cfg.travelDepart = require('../../services/travel-activity').normalizeTravelDepart(src.travelDepart, cfg.travelDepart);
+    }
 
     return cfg;
 }
@@ -606,6 +612,7 @@ accountFallbackConfig = {
     fnosRanch: require('../../services/ranch/fnos-ranch').normalizeFnosRanch(undefined), // 2026-11-16
     fnosGrassLands: require('../../services/farm/fnos-grass-lands').normalizeFnosGrassLands(undefined), // 2026-11-16
     travelAuto: true,
+    travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 },
 };
 
 const globalConfig: GlobalConfig = {

@@ -242,6 +242,8 @@ function createDataProvider(options: DataProviderOptions) {
         claimSolarTerm: (accountRef: string, termId: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimSolarTerm', termId),
         getCurrentQingMeiActivity: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getCurrentQingMeiActivity'),
         getTravelActivityStatus: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getTravelActivityStatus'),
+        departTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'departTravel', payload),
+        inviteTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'inviteTravel', payload),
         claimQingMeiDailySeed: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimQingMeiDailySeed'),
         startQingMeiBrew: (accountRef: string, ingredients: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'startQingMeiBrew', ingredients),
         continueQingMeiBrew: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'continueQingMeiBrew'),
@@ -371,6 +373,7 @@ function createDataProvider(options: DataProviderOptions) {
                 'fnosGrassLands', // 2026-11-16 最后 X 块地只种牧草
                 'fnosSolar', // 2026-12-10 节令日历（农场自动控制）
                 'travelAuto',
+                'travelDepart',
                 'friendRabbitTargetGids',
             ]) {
                 copyIfPresent(key);

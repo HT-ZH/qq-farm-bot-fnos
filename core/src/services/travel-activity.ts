@@ -43,7 +43,22 @@ const rt: {
     travelNextAt: number;
     lastLog: string;
     activityOpen: boolean | null;
-} = { nextAt: 0, travelNextAt: 0, lastLog: '', activityOpen: null };
+    departFailUntil: number;
+    inviteFailUntil: number;
+    lastInvitedDepartedAt: number;
+} = { nextAt: 0, travelNextAt: 0, lastLog: '', activityOpen: null, departFailUntil: 0, inviteFailUntil: 0, lastInvitedDepartedAt: 0 };
+const INVITE_WINDOW_SEC = 60 * 60; // TravelBase.invite_minutes = 60
+const INVITE_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_INVITE_COUNT_LIMIT = 20;
+
+/**
+ * 宠物旅行携带物品配置（账号级）：
+ * - autoDepart：宠物空闲时是否自动放置物品出发（还需「川蜀纪行自动控制」开启），缺省 true（保持原有行为）。
+ * - foodId：自动出发携带的食物；0 = 自动（背包里第一个旅行食物）。
+ * - gearId：自动出发携带的玩具；-1 = 自动（背包里第一个玩具，没有就不带），0 = 不带玩具，>0 = 指定玩具。
+ */
+const DEFAULT_TRAVEL_DEPART = { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 };
+const DEPART_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 
 function num(value: any): number {
     if (value === null || value === undefined) return 0;
@@ -106,17 +121,141 @@ function petStatuses(info: any): Array<{ pet_id: number; status: number }> {
     return (info?.pets?.statuses || []).map((row: any) => ({ pet_id: num(row?.pet_id), status: num(row?.status) }));
 }
 
-function idlePetId(info: any): number {
-    const idle = petStatuses(info).find(row => row.pet_id > 0 && row.status === 0);
+function petRestEndMap(info: any): Map<number, number> {
+    const map = new Map<number, number>();
+    for (const row of Array.isArray(info?.pets?.moods) ? info.pets.moods : []) {
+        const id = num(row?.pet_id);
+        if (id > 0) map.set(id, num(row?.value));
+    }
+    return map;
+}
+
+function petRestEndAt(info: any, petId: number): number {
+    return petRestEndMap(info).get(petId) || 0;
+}
+
+function formatRemainSec(sec: number): string {
+    const s = Math.max(0, Math.floor(sec));
+    if (s < 60) return `${s}秒`;
+    const h = Math.floor(s / 3600);
+    const m = Math.ceil((s % 3600) / 60);
+    if (h <= 0) return `${m}分钟`;
+    if (m === 60) return `${h + 1}小时`;
+    return m > 0 ? `${h}小时${m}分钟` : `${h}小时`;
+}
+
+function idlePetId(info: any, serverSec: number = nowSec()): number {
+    const restMap = petRestEndMap(info);
+    const idle = petStatuses(info).find(row => {
+        if (row.pet_id <= 0 || row.status !== 0) return false;
+        const restEnd = restMap.get(row.pet_id) || 0;
+        return restEnd <= serverSec;
+    });
     return idle ? idle.pet_id : 0;
+}
+
+function earliestRestingEndSec(info: any, serverSec: number = nowSec()): number {
+    const restMap = petRestEndMap(info);
+    let earliest = 0;
+    for (const row of petStatuses(info)) {
+        if (row.status !== 0) continue;
+        const end = restMap.get(row.pet_id) || 0;
+        if (end > serverSec && (earliest === 0 || end < earliest)) earliest = end;
+    }
+    return earliest;
 }
 
 function anyPetStatus(info: any, status: number): boolean {
     return petStatuses(info).some(row => row.status === status);
 }
 
-function unknownPetStatus(info: any): boolean {
-    return petStatuses(info).some(row => row.status !== 0 && row.status !== 1 && row.status !== 2 && row.status !== 3);
+/**
+ * 未知状态：抓包只确认了 0 空闲、1 准备出发、2 旅行中、3 返程待领。
+ * 用户提到的「休息」在现有抓包与 wxapkg 配置里都没有对应的枚举值或结束时间字段，
+ * 因此不把任何未知值认定为休息，只当作「不可出发的未知状态」安全兼容，也不据此触发领奖。
+ */
+function isUnknownPetStatus(status: number): boolean {
+    return status !== 0 && status !== 1 && status !== 2 && status !== 3;
+}
+
+const PET_STATUS_TEXT: Record<number, string> = {
+    0: '空闲',
+    1: '已放好物品，准备出发',
+    2: '旅行中',
+    3: '已返程，待领奖',
+};
+
+function petStatusText(status: number): string {
+    return PET_STATUS_TEXT[status] || `未知状态（${status}），暂不可出发`;
+}
+
+function petName(petId: number): string {
+    try {
+        const { getItemById, getItemName } = require('../config/gameConfig');
+        const name = getItemById(petId)?.name || getItemName(petId);
+        if (name && !String(name).startsWith('未知')) return String(name);
+    } catch { /* ignore */ }
+    return '宠物 #' + petId;
+}
+
+/** 每只宠物：名称、状态、休息结束时间与剩余秒数、是否可派出、狗狗能力（速度与技能）。 */
+function petListDto(info: any, serverSec: number = nowSec()): any[] {
+    const { getPetAbility } = require('./travel-data');
+    const restMap = petRestEndMap(info);
+    const seen = new Set<number>();
+    const out: any[] = [];
+    for (const row of petStatuses(info)) {
+        if (row.pet_id <= 0 || seen.has(row.pet_id)) continue;
+        seen.add(row.pet_id);
+        const restEndSec = restMap.get(row.pet_id) || 0;
+        const resting = row.status === 0 && restEndSec > serverSec;
+        const restRemainSec = resting ? restEndSec - serverSec : 0;
+        const available = row.status === 0 && !resting;
+        out.push({
+            petId: row.pet_id,
+            name: petName(row.pet_id),
+            status: row.status,
+            statusText: resting ? '休息中' : petStatusText(row.status),
+            resting,
+            restEndAt: restEndSec > 0 ? restEndSec * 1000 : null,
+            restRemainSec,
+            available,
+            canDepart: available,
+            unknownStatus: isUnknownPetStatus(row.status),
+            ability: getPetAbility(row.pet_id),
+        });
+    }
+    for (const [id, restEndSec] of restMap) {
+        if (seen.has(id)) continue;
+        const resting = restEndSec > serverSec;
+        out.push({
+            petId: id,
+            name: petName(id),
+            status: null,
+            statusText: resting ? '休息中' : '状态未知，暂不可出发',
+            resting,
+            restEndAt: restEndSec > 0 ? restEndSec * 1000 : null,
+            restRemainSec: resting ? restEndSec - serverSec : 0,
+            available: false,
+            canDepart: false,
+            unknownStatus: !resting,
+            ability: getPetAbility(id),
+        });
+    }
+    return out;
+}
+
+function petUnavailableReason(info: any, petId: number, serverSec: number = nowSec()): string {
+    const row = petStatuses(info).find(item => item.pet_id === petId);
+    if (!row) return `没有找到宠物 ${petName(petId)}，请刷新后重新选择`;
+    if (row.status === 0) {
+        const restEnd = petRestEndAt(info, petId);
+        if (restEnd > serverSec) {
+            return `${petName(petId)} 正在休息中（约 ${formatRemainSec(restEnd - serverSec)}后可出发），暂时不能出发`;
+        }
+        return '';
+    }
+    return `${petName(petId)} 当前${petStatusText(row.status)}，不能出发`;
 }
 
 function hasPendingSettle(info: any): boolean {
@@ -134,11 +273,12 @@ function hasLevelBonusRedDot(info: any): boolean {
 }
 
 function isTraveling(info: any): boolean {
-    return num(info?.busy) === 1 || anyPetStatus(info, 2) || anyPetStatus(info, 1);
+    return num(info?.busy) > 0 || anyPetStatus(info, 2) || anyPetStatus(info, 1);
 }
 
 function isAwaitingReturnClaim(info: any, serverSec: number): boolean {
-    if (anyPetStatus(info, 3) || hasPendingSettle(info) || unknownPetStatus(info)) return true;
+    // 未知状态（可能是「休息」等尚未确认的状态）不再当作返程待领，避免误发 ClaimSettle
+    if (anyPetStatus(info, 3) || hasPendingSettle(info)) return true;
     const returnAt = num(info?.pets?.return_at);
     if (anyPetStatus(info, 2) && returnAt > 0 && serverSec >= returnAt) return true;
     return false;
@@ -175,6 +315,75 @@ function findBattlePass(reply: any): any | null {
 
 function playerLevel(): number {
     try { return num(require('./status').statusData?.level); } catch { return 0; }
+}
+
+function toItemId(value: unknown, fallback: number): number {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeTravelDepart(input: any, fallback: any = DEFAULT_TRAVEL_DEPART): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number } {
+    const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_TRAVEL_DEPART;
+    const src = input && typeof input === 'object' ? input : {};
+    const foodId = toItemId(src.foodId, toItemId(base.foodId, 0));
+    const gearId = toItemId(src.gearId, toItemId(base.gearId, -1));
+    const petId = toItemId(src.petId, toItemId(base.petId, 0));
+    const rawMax = toItemId(src.inviteMaxCount, toItemId(base.inviteMaxCount, DEFAULT_TRAVEL_DEPART.inviteMaxCount));
+    const inviteMaxCount = Math.max(1, Math.min(MAX_INVITE_COUNT_LIMIT, rawMax || DEFAULT_TRAVEL_DEPART.inviteMaxCount));
+    return {
+        petId: petId > 0 ? petId : 0,
+        autoDepart: src.autoDepart === undefined || src.autoDepart === null ? base.autoDepart !== false : !!src.autoDepart,
+        foodId: foodId > 0 && isTravelFood(foodId) ? foodId : 0,
+        gearId: gearId > 0 ? (isTravelToy(gearId) ? gearId : -1) : (gearId === 0 ? 0 : -1),
+        autoInvite: src.autoInvite === undefined || src.autoInvite === null ? !!base.autoInvite : !!src.autoInvite,
+        inviteMaxCount,
+    };
+}
+
+function readDepartConfig(): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number } {
+    try {
+        const accountId = process.env.FARM_ACCOUNT_ID || '';
+        return normalizeTravelDepart(require('../models/store').getConfigSnapshot(accountId)?.travelDepart);
+    } catch {
+        return { ...DEFAULT_TRAVEL_DEPART };
+    }
+}
+
+function bagCount(bag: any[], itemId: number): number {
+    let total = 0;
+    for (const item of Array.isArray(bag) ? bag : []) {
+        if (num(item?.item_id) === itemId) total += Math.max(0, num(item?.count));
+    }
+    return total;
+}
+
+function bagKind(itemId: number): string {
+    if (isTravelFood(itemId)) return 'food';
+    if (isTravelToy(itemId)) return 'toy';
+    return 'other';
+}
+
+/** 按配置挑选自动出发要带的物品；指定物品不足时返回 missing 说明，不擅自换别的。 */
+function chooseAutoItems(bag: any[], cfg: { foodId: number; gearId: number }): { foodId: number; gearId: number; missing: string } {
+    let foodId = 0;
+    let gearId = 0;
+    if (cfg.foodId > 0) {
+        if (bagCount(bag, cfg.foodId) <= 0) return { foodId: 0, gearId: 0, missing: `指定的食物 ${itemName(cfg.foodId)} 已用完` };
+        foodId = cfg.foodId;
+    } else {
+        const food = pickBagItem(bag, isTravelFood);
+        if (!food) return { foodId: 0, gearId: 0, missing: '旅行背包没有可用食物' };
+        foodId = food.item_id;
+    }
+    if (cfg.gearId > 0) {
+        if (bagCount(bag, cfg.gearId) <= 0) return { foodId, gearId: 0, missing: `指定的玩具 ${itemName(cfg.gearId)} 已用完` };
+        gearId = cfg.gearId;
+    } else if (cfg.gearId !== 0) {
+        const toy = pickBagItem(bag, isTravelToy);
+        gearId = toy ? toy.item_id : 0;
+    }
+    return { foodId, gearId, missing: '' };
 }
 
 function readEnabled(): boolean {
@@ -266,12 +475,135 @@ async function claimBattlePass(activityId: string): Promise<any> {
     return types.ActivityOperateReply.decode(response.body);
 }
 
-function settleRewardText(settle: any): string {
+function settleRewardItems(settle: any): Array<{ itemId: number; name: string; count: number }> {
     const entries = Array.isArray(settle?.rewards) ? settle.rewards : [];
-    const items = entries
+    return entries
         .map((entry: any) => entry?.payload?.item)
-        .filter((item: any) => item && num(item.id) > 0 && num(item.count) > 0);
-    return itemText(items);
+        .filter((item: any) => item && num(item.id) > 0 && num(item.count) > 0)
+        .map((item: any) => {
+            const id = num(item.id);
+            return { itemId: id, name: itemName(id), count: num(item.count) };
+        });
+}
+
+function settleRewardText(settle: any): string {
+    const items = settleRewardItems(settle);
+    return items.map(v => `${v.name} ×${v.count}`).join('、');
+}
+
+async function getTravelMap(): Promise<Array<{ cityId: number; name: string; desc: string; unlockedAt: number | null; visitCount: number }>> {
+    const { types } = require('../utils/proto');
+    const { getTravelCityInfo } = require('./travel-data');
+    const reply = await sendTravel('GetMap', types.GetMapRequest, {});
+    const cities = Array.isArray(reply?.cities) ? reply.cities : [];
+    return cities
+        .map((c: any) => {
+            const cityId = num(c?.city_id);
+            if (cityId <= 0) return null;
+            const meta = getTravelCityInfo(cityId);
+            const unlockedSec = num(c?.unlocked_at);
+            return {
+                cityId,
+                name: meta.name,
+                desc: meta.desc,
+                unlockedAt: unlockedSec > 0 ? unlockedSec * 1000 : null,
+                visitCount: num(c?.visit_count),
+            };
+        })
+        .filter(Boolean);
+}
+
+/** 随机源：默认 Math.random；测试可用 setInviteRandom 替换为可控随机源。 */
+let inviteRandom: () => number = () => Math.random();
+
+function setInviteRandom(fn: (() => number) | null): void {
+    inviteRandom = typeof fn === 'function' ? fn : () => Math.random();
+}
+
+/** 从「可邀请且未邀请」候选里随机抽取最多 count 个（Fisher-Yates 洗牌后取前 count 个）。 */
+function pickRandomInviteTargets(candidates: number[], count: number): number[] {
+    const pool = Array.from(new Set((Array.isArray(candidates) ? candidates : []).filter(v => Number(v) > 0)));
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    for (let i = pool.length - 1; i > 0; i--) {
+        const r = Number(inviteRandom());
+        const j = Math.min(i, Math.max(0, Math.floor((Number.isFinite(r) ? r : 0) * (i + 1))));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return pool.slice(0, Math.min(n, pool.length));
+}
+
+async function listSentInvites(): Promise<{ sentCount: number; invitableGids: number[]; invitedGids: number[]; totalEntries: number }> {
+    const { types } = require('../utils/proto');
+    const reply = await sendTravel('ListSentInvites', types.ListSentInvitesRequest, {});
+    const entries = Array.isArray(reply?.entries) ? reply.entries : [];
+    const invitedGids: number[] = [];
+    const invitableGids: number[] = [];
+    const seen = new Set<number>();
+    for (const entry of entries) {
+        const gid = num(entry?.gid);
+        if (gid <= 0 || seen.has(gid)) continue;
+        seen.add(gid);
+        if (num(entry?.invited) === 1) {
+            invitedGids.push(gid);
+        } else if (num(entry?.can_invite) === 1) {
+            invitableGids.push(gid);
+        }
+    }
+    if (entries.length === 0) {
+        try {
+            const cached = require('./friend').getFriendsListCacheOnly() || [];
+            for (const f of cached) {
+                const gid = num(f?.gid);
+                if (gid > 0 && !seen.has(gid)) {
+                    seen.add(gid);
+                    invitableGids.push(gid);
+                }
+            }
+        } catch { /* ignore */ }
+    }
+    return { sentCount: invitedGids.length, invitableGids, invitedGids, totalEntries: entries.length };
+}
+
+async function sendTravelInvite(gids: number[]): Promise<any> {
+    const { types } = require('../utils/proto');
+    const clean = Array.from(new Set((Array.isArray(gids) ? gids : []).map(v => num(v)).filter(v => v > 0)));
+    return sendTravel('SendInvite', types.SendInviteRequest, { gids: clean });
+}
+
+function inviteWindowRemainSec(info: any, serverSec: number): number {
+    const departedAt = num(info?.pets?.departed_at);
+    if (departedAt <= 0) return INVITE_WINDOW_SEC;
+    return Math.max(0, departedAt + INVITE_WINDOW_SEC - serverSec);
+}
+
+async function maybeAutoInvite(info: any, serverSec: number, nowMs: number, departCfg: { autoInvite: boolean; inviteMaxCount: number }): Promise<number> {
+    if (!departCfg.autoInvite) return 0;
+    if (!anyPetStatus(info, 2)) return 0;
+    if (nowMs < rt.inviteFailUntil) return 0;
+    const departedAt = num(info?.pets?.departed_at);
+    if (departedAt > 0 && rt.lastInvitedDepartedAt === departedAt) return 0;
+    if (inviteWindowRemainSec(info, serverSec) <= 0) return 0;
+    const maxCount = Math.max(1, Math.min(MAX_INVITE_COUNT_LIMIT, departCfg.inviteMaxCount || DEFAULT_TRAVEL_DEPART.inviteMaxCount));
+    try {
+        const sent = await listSentInvites();
+        const remainingQuota = maxCount - sent.sentCount;
+        if (remainingQuota <= 0 || sent.invitableGids.length === 0) {
+            if (departedAt > 0 && sent.sentCount > 0) rt.lastInvitedDepartedAt = departedAt;
+            return 0;
+        }
+        const targets = pickRandomInviteTargets(sent.invitableGids, remainingQuota);
+        await sendTravelInvite(targets);
+        if (departedAt > 0) rt.lastInvitedDepartedAt = departedAt;
+        rt.inviteFailUntil = 0;
+        const accountId = process.env.FARM_ACCOUNT_ID || '';
+        try { require('./travel-data').recordTravelInvite(accountId, targets.length); } catch { /* ignore */ }
+        log(`川蜀纪行：已自动向 ${targets.length} 位好友发送同行邀请`, { result: 'ok' });
+        return targets.length;
+    } catch (e: any) {
+        rt.inviteFailUntil = nowMs + INVITE_FAIL_COOLDOWN_MS;
+        logOnce(`川蜀纪行：自动发送同行邀请失败：${e?.message || e}，10 分钟后再试`, { result: 'error' }, true);
+        return 0;
+    }
 }
 
 /**
@@ -313,8 +645,8 @@ function scheduleTravelFollowUp(delayMs: number): void {
     } catch { /* ignore */ }
 }
 
-async function runTravelTick(nowMs: number = Date.now(), options: { force?: boolean } = {}): Promise<{ claimedInitial: boolean; claimedReturn: boolean; placed: boolean; claimedPass: boolean; skippedTravel: boolean; awaitingReturn: boolean }> {
-    const result = { claimedInitial: false, claimedReturn: false, placed: false, claimedPass: false, skippedTravel: false, awaitingReturn: false };
+async function runTravelTick(nowMs: number = Date.now(), options: { force?: boolean } = {}): Promise<{ claimedInitial: boolean; claimedReturn: boolean; placed: boolean; claimedPass: boolean; skippedTravel: boolean; awaitingReturn: boolean; invitedCount: number }> {
+    const result = { claimedInitial: false, claimedReturn: false, placed: false, claimedPass: false, skippedTravel: false, awaitingReturn: false, invitedCount: 0 };
     if (!readEnabled()) return result;
     if (!options.force && nowMs < rt.nextAt) return result;
 
@@ -378,7 +710,18 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             const settled = await claimTravelReturnReward(info);
             if (settled.claimed) {
                 result.claimedReturn = true;
-                const rewardSummary = settleRewardText(settled.settle || info?.settle);
+                const settleObj = settled.settle || info?.settle;
+                const rewardSummary = settleRewardText(settleObj);
+                const accountId = process.env.FARM_ACCOUNT_ID || '';
+                const returnedPet = petStatuses(info).find(row => row.status === 3 || row.status === 2);
+                try {
+                    require('./travel-data').recordTravelSettlement(accountId, {
+                        settledAt: serverSec * 1000,
+                        rewards: settleRewardItems(settleObj),
+                        petId: returnedPet ? returnedPet.pet_id : 0,
+                        petName: returnedPet ? petName(returnedPet.pet_id) : '宠物',
+                    });
+                } catch { /* ignore */ }
                 rt.lastLog = '';
                 log(`川蜀纪行：返程结算奖励已领取${rewardSummary ? `：${rewardSummary}` : ''}`, { result: 'ok' });
                 info = settled.info || await getTravelInfo();
@@ -391,7 +734,11 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             await checkTravelLevelBonus(info);
         }
 
-        if (anyPetStatus(info, 2) || (num(info?.busy) === 1 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) {
+        if (anyPetStatus(info, 2) || (num(info?.busy) > 0 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) {
+            const departCfg = readDepartConfig();
+            if (departCfg.autoInvite && anyPetStatus(info, 2)) {
+                result.invitedCount = await maybeAutoInvite(info, serverSec, nowMs, departCfg);
+            }
             result.skippedTravel = true;
             const returnAt = num(info?.pets?.return_at);
             const remainMs = returnAt > serverSec ? (returnAt - serverSec) * 1000 + RETURN_SLACK_MS : CHECK_INTERVAL_MS;
@@ -407,20 +754,66 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             return result;
         }
 
-        const food = pickBagItem(info?.bag, isTravelFood);
-        const toy = pickBagItem(info?.bag, isTravelToy);
-        const petId = idlePetId(info);
-        if (!food) {
-            logOnce('川蜀纪行：旅行背包没有可用食物，暂不出发', { result: 'skip' });
+        const departCfg = readDepartConfig();
+        if (!departCfg.autoDepart) {
+            result.skippedTravel = true;
+            logOnce('川蜀纪行：宠物空闲，自动出发已关闭，可在活动中心「川蜀纪行 → 宠物旅行」手动出发', { result: 'skip' });
             return result;
         }
+        if (nowMs < rt.departFailUntil) {
+            result.skippedTravel = true;
+            return result;
+        }
+        const choice = chooseAutoItems(info?.bag, departCfg);
+        if (choice.missing) {
+            logOnce(`川蜀纪行：${choice.missing}，暂不自动出发`, { result: 'skip' });
+            return result;
+        }
+        let petId = 0;
+        if (departCfg.petId > 0) {
+            const reason = petUnavailableReason(info, departCfg.petId, serverSec);
+            if (reason) {
+                // 指定宠物不可用（含休息中）时不擅自换成别的宠物，等它空闲
+                logOnce(`川蜀纪行：自动出发指定的${reason}，暂不自动出发（不会改派其他宠物）`, { result: 'skip' });
+                const restEnd = petRestEndAt(info, departCfg.petId);
+                if (restEnd > serverSec) {
+                    const remainMs = (restEnd - serverSec) * 1000 + RETURN_SLACK_MS;
+                    rt.travelNextAt = nowMs + remainMs;
+                    scheduleTravelFollowUp(remainMs);
+                }
+                return result;
+            }
+            petId = departCfg.petId;
+        } else {
+            petId = idlePetId(info, serverSec);
+        }
         if (!petId) {
-            logOnce('川蜀纪行：没有空闲宠物，暂不出发', { result: 'skip' });
+            const earliestRest = earliestRestingEndSec(info, serverSec);
+            if (earliestRest > serverSec) {
+                logOnce(`川蜀纪行：所有宠物均在休息中（最快约 ${formatRemainSec(earliestRest - serverSec)}后可出发），暂不出发`, { result: 'skip' });
+                const remainMs = (earliestRest - serverSec) * 1000 + RETURN_SLACK_MS;
+                rt.travelNextAt = nowMs + remainMs;
+                scheduleTravelFollowUp(remainMs);
+                return result;
+            }
+            const unknown = petStatuses(info).filter(row => isUnknownPetStatus(row.status));
+            logOnce(unknown.length > 0
+                ? `川蜀纪行：没有空闲宠物（${unknown.map(row => `${petName(row.pet_id)} ${petStatusText(row.status)}`).join('、')}），暂不出发`
+                : '川蜀纪行：没有空闲宠物，暂不出发', { result: 'skip' });
             return result;
         }
 
-        const toyId = toy ? toy.item_id : 0;
-        const placed = await placeTravelItem(food.item_id, toyId, petId);
+        const food = { item_id: choice.foodId };
+        const toyId = choice.gearId;
+        let placed: any;
+        try {
+            placed = await placeTravelItem(food.item_id, toyId, petId);
+            rt.departFailUntil = 0;
+        } catch (e: any) {
+            rt.departFailUntil = nowMs + DEPART_FAIL_COOLDOWN_MS;
+            logOnce(`川蜀纪行：自动出发失败：${e?.message || e}，10 分钟后再试`, { result: 'error' }, true);
+            return result;
+        }
         result.placed = true;
         rt.lastLog = '';
         log(
@@ -431,6 +824,20 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
         );
         info = placed?.info || info;
         const returnAt = num(info?.pets?.return_at);
+        try {
+            const accountId = process.env.FARM_ACCOUNT_ID || '';
+            require('./travel-data').recordTravelDeparture(accountId, {
+                departedAt: serverSec * 1000,
+                source: 'auto',
+                petId,
+                petName: petName(petId),
+                foodId: food.item_id,
+                foodName: itemName(food.item_id),
+                gearId: toyId,
+                gearName: toyId > 0 ? itemName(toyId) : '',
+                expectedReturnAt: returnAt > 0 ? returnAt * 1000 : null,
+            });
+        } catch { /* ignore */ }
         if (returnAt > serverSec) {
             const remainMs = (returnAt - serverSec) * 1000 + RETURN_SLACK_MS;
             rt.travelNextAt = nowMs + remainMs;
@@ -455,6 +862,9 @@ function startTravelAuto(scheduler: any, runExclusive: (name: string, fn: () => 
     rt.nextAt = 0;
     rt.travelNextAt = 0;
     rt.activityOpen = null;
+    rt.departFailUntil = 0;
+    rt.inviteFailUntil = 0;
+    rt.lastInvitedDepartedAt = 0;
     const skip = () => {
         try { if (require('./fnos-quiet-priority').isFnosIdleActive()) return true; } catch { /* ignore */ }
         try { return !!require('./fnos-timetable').miscShouldWait(); } catch { return false; }
@@ -480,6 +890,9 @@ function resetTravelAutoRuntime(): void {
     rt.travelNextAt = 0;
     rt.lastLog = '';
     rt.activityOpen = null;
+    rt.departFailUntil = 0;
+    rt.inviteFailUntil = 0;
+    rt.lastInvitedDepartedAt = 0;
 }
 
 function normalizeTravelAuto(input: unknown, fallback = true): boolean {
@@ -520,6 +933,7 @@ async function getTravelActivityStatus(): Promise<any> {
         endTime: null,
         active: false,
         autoEnabled,
+        departConfig: readDepartConfig(),
         unlockLevel: UNLOCK_LEVEL,
         playerLevel: playerLevel(),
         pass: null,
@@ -554,20 +968,37 @@ async function getTravelActivityStatus(): Promise<any> {
         const statuses = petStatuses(info);
         let state = 'idle';
         if (isAwaitingReturnClaim(info, serverSec)) state = 'returned';
-        else if (anyPetStatus(info, 2) || (num(info?.busy) === 1 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) state = 'traveling';
+        else if (anyPetStatus(info, 2) || (num(info?.busy) > 0 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) state = 'traveling';
         else if (anyPetStatus(info, 1)) state = 'preparing';
         const travelingPet = statuses.find(row => row.status === 2 || row.status === 1);
+        const visitedCities = await getTravelMap().catch(() => []);
+        const windowRemainSec = state === 'traveling' ? inviteWindowRemainSec(info, serverSec) : 0;
+        const sentInfo = state === 'traveling' ? await listSentInvites().catch(() => null) : null;
+        const history = (() => { try { return require('./travel-data').readTravelHistory(accountId); } catch { return []; } })();
         result.travel = {
             state,
             unlocked: num(info?.unlock?.unlocked) !== 0,
             petCount: statuses.length,
-            petId: travelingPet ? travelingPet.pet_id : idlePetId(info),
+            petId: travelingPet ? travelingPet.pet_id : idlePetId(info, serverSec),
             departedAt: num(info?.pets?.departed_at) > 0 ? num(info?.pets?.departed_at) * 1000 : null,
             returnAt: num(info?.pets?.return_at) > 0 ? num(info?.pets?.return_at) * 1000 : null,
             initialItemsClaimable: hasClaimableInitialItems(info),
             placedFood: stackDto(info?.placed?.food),
             placedGear: stackDto(info?.placed?.gear),
-            bag: (Array.isArray(info?.bag) ? info.bag : []).map(stackDto).filter(Boolean),
+            bag: (Array.isArray(info?.bag) ? info.bag : []).map(stackDto).filter(Boolean).map((row: any) => ({ ...row, kind: bagKind(row.itemId) })),
+            pets: petListDto(info, serverSec),
+            busy: num(info?.busy) > 0,
+            travelCount: num(info?.busy),
+            travelId: String(info?.travel_id || ''),
+            invite: {
+                sentCount: sentInfo ? sentInfo.sentCount : 0,
+                invitableCount: sentInfo ? sentInfo.invitableGids.length : 0,
+                canInvite: state === 'traveling' && windowRemainSec > 0,
+                windowRemainSec,
+                candidates: state === 'traveling' && windowRemainSec > 0 ? inviteCandidatesDto(sentInfo) : [],
+            },
+            visitedCities,
+            history,
         };
     } catch (e: any) {
         result.travelError = '读取宠物旅行状态失败：' + (e?.message || e);
@@ -575,7 +1006,212 @@ async function getTravelActivityStatus(): Promise<any> {
     return result;
 }
 
+const STATE_TEXT: Record<string, string> = {
+    idle: '空闲，等待出发',
+    preparing: '已放好物品，准备出发',
+    traveling: '旅行中',
+    returned: '已返程，等待领取旅行奖励',
+};
+
+function travelStateOf(info: any, serverSec: number): string {
+    if (isAwaitingReturnClaim(info, serverSec)) return 'returned';
+    if (anyPetStatus(info, 2) || (num(info?.busy) > 0 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) return 'traveling';
+    if (anyPetStatus(info, 1)) return 'preparing';
+    return 'idle';
+}
+
+/**
+ * 手动出发：按用户选择的食物 / 玩具放置（PlaceItem），放置后游戏会自动出发。
+ * 业务失败不抛错，返回 { departed: false, message }，并附带最新状态。
+ */
+async function departTravelManually(input: any): Promise<any> {
+    const fail = async (message: string) => ({ departed: false, message, status: await getTravelActivityStatus().catch(() => null) });
+    const foodId = toItemId(input?.foodId, 0);
+    const gearId = toItemId(input?.gearId, 0);
+    const wantedPetId = toItemId(input?.petId, 0);
+    if (foodId <= 0) return fail('请先选择要携带的食物');
+    if (!isTravelFood(foodId)) return fail('所选食物不是旅行食物');
+    if (gearId < 0 || (gearId > 0 && !isTravelToy(gearId))) return fail('所选玩具不是旅行玩具');
+    const level = playerLevel();
+    if (level > 0 && level < UNLOCK_LEVEL) return fail(`${UNLOCK_LEVEL} 级解锁宠物旅行，当前 ${level} 级`);
+    try {
+        let info = await getTravelInfo();
+        if (hasClaimableInitialItems(info)) {
+            try {
+                const claimed = await claimInitialItem();
+                info = claimed?.info || await getTravelInfo();
+                log('川蜀纪行：初始道具已领取', { result: 'ok' });
+            } catch (e: any) {
+                if (num(e?.code) === INITIAL_ITEM_ALREADY_CLAIMED) info = await getTravelInfo();
+                else throw e;
+            }
+        }
+        const serverSec = nowSec();
+        const state = travelStateOf(info, serverSec);
+        let petId = 0;
+        if (wantedPetId > 0) {
+            const reason = petUnavailableReason(info, wantedPetId, serverSec);
+            if (reason) return fail(reason);
+            if (state !== 'idle') return fail(`${petName(wantedPetId)} 空闲，但当前旅行整体状态为「${STATE_TEXT[state] || state}」，暂时无法出发`);
+            petId = wantedPetId;
+        } else {
+            if (state !== 'idle') return fail(`宠物当前不是空闲状态（${STATE_TEXT[state] || state}），无法出发`);
+            petId = idlePetId(info, serverSec);
+        }
+        if (!petId) {
+            const earliestRest = earliestRestingEndSec(info, serverSec);
+            if (earliestRest > serverSec) return fail(`当前所有宠物都在休息中，最快约 ${formatRemainSec(earliestRest - serverSec)}后可出发`);
+            return fail('当前没有空闲的宠物');
+        }
+        if (bagCount(info?.bag, foodId) <= 0) return fail(`旅行背包里没有 ${itemName(foodId)}，请重新选择`);
+        if (gearId > 0 && bagCount(info?.bag, gearId) <= 0) return fail(`旅行背包里没有 ${itemName(gearId)}，请重新选择或不带玩具`);
+        const placed = await placeTravelItem(foodId, gearId, petId);
+        rt.lastLog = '';
+        rt.departFailUntil = 0;
+        const placedReturnAt = num(placed?.info?.pets?.return_at);
+        try {
+            const accountId = process.env.FARM_ACCOUNT_ID || '';
+            require('./travel-data').recordTravelDeparture(accountId, {
+                departedAt: serverSec * 1000,
+                source: 'manual',
+                petId,
+                petName: petName(petId),
+                foodId,
+                foodName: itemName(foodId),
+                gearId,
+                gearName: gearId > 0 ? itemName(gearId) : '',
+                expectedReturnAt: placedReturnAt > 0 ? placedReturnAt * 1000 : null,
+            });
+        } catch { /* ignore */ }
+        log(
+            gearId > 0
+                ? `川蜀纪行：手动出发，已放置食物 ${itemName(foodId)} 与玩具 ${itemName(gearId)}，${petName(petId)} 出发旅行`
+                : `川蜀纪行：手动出发，已放置食物 ${itemName(foodId)}（不带玩具），${petName(petId)} 出发旅行`,
+            { result: 'ok' },
+        );
+        await new Promise(resolve => setTimeout(resolve, PLACE_SETTLE_MS));
+        const status = await getTravelActivityStatus().catch(() => null);
+        const after = status?.travel?.state;
+        const suffix = after && after !== 'idle' ? `，当前状态：${STATE_TEXT[after] || after}` : '';
+        return {
+            departed: true,
+            message: `已放置${itemName(foodId)}${gearId > 0 ? ' + ' + itemName(gearId) : ''}，${petName(petId)} 出发旅行${suffix}`,
+            status,
+        };
+    } catch (e: any) {
+        return fail('出发失败：' + (e?.message || e));
+    }
+}
+
+async function departTravelManuallyExclusive(input: any): Promise<any> {
+    try {
+        return await require('./automation-lock').runExclusiveAutomationTask('travel_manual', () => departTravelManually(input));
+    } catch {
+        return departTravelManually(input);
+    }
+}
+
+function friendNameMap(): Map<number, string> {
+    const map = new Map<number, string>();
+    try {
+        const cached = require('./friend').getFriendsListCacheOnly() || [];
+        for (const f of Array.isArray(cached) ? cached : []) {
+            const gid = num(f?.gid);
+            const name = String(f?.remark || f?.name || '').trim();
+            if (gid > 0 && name) map.set(gid, name);
+        }
+    } catch { /* ignore */ }
+    return map;
+}
+
+function friendDisplayName(gid: number, names: Map<number, string>): string {
+    const name = names.get(gid);
+    if (name) return name;
+    const text = String(gid);
+    return '#' + text.slice(-4);
+}
+
+/** 详情页用的同行邀请好友列表（仅返回给当前账号自己的界面，不写日志）。 */
+function inviteCandidatesDto(sent: { invitableGids: number[]; invitedGids: number[] } | null): Array<{ gid: number; name: string; invited: boolean }> {
+    if (!sent) return [];
+    const names = friendNameMap();
+    return [
+        ...sent.invitableGids.map(gid => ({ gid, name: friendDisplayName(gid, names), invited: false })),
+        ...sent.invitedGids.map(gid => ({ gid, name: friendDisplayName(gid, names), invited: true })),
+    ];
+}
+
+/**
+ * 手动邀请好友同行：宠物需处于旅行中且在出发 1 小时窗口内。
+ * - 传 gids: number[]：只邀请勾选的好友（必须都在当前「可邀请且未邀请」集合内）。
+ * - 不传 gids（或 mode: 'random'）：从可邀请且未邀请好友中随机抽取最多 maxCount 位。
+ */
+async function inviteTravelManually(input: any = {}): Promise<any> {
+    const fail = async (message: string) => ({ invited: false, count: 0, message, status: await getTravelActivityStatus().catch(() => null) });
+    const level = playerLevel();
+    if (level > 0 && level < UNLOCK_LEVEL) return fail(`${UNLOCK_LEVEL} 级解锁宠物旅行，当前 ${level} 级`);
+    try {
+        const info = await getTravelInfo();
+        const serverSec = nowSec();
+        const state = travelStateOf(info, serverSec);
+        if (state !== 'traveling') return fail(`宠物当前不在旅行中（${STATE_TEXT[state] || state}），无法发送同行邀请`);
+        if (inviteWindowRemainSec(info, serverSec) <= 0) return fail('已超过出发后 1 小时同行邀请窗口，本次旅行无法再邀请');
+        const cfg = readDepartConfig();
+        const reqMax = toItemId(input?.maxCount, cfg.inviteMaxCount);
+        const maxCount = Math.max(1, Math.min(MAX_INVITE_COUNT_LIMIT, reqMax > 0 ? reqMax : cfg.inviteMaxCount));
+        const sent = await listSentInvites();
+        if (sent.invitableGids.length === 0) {
+            return fail(sent.sentCount > 0 ? `当前已邀请 ${sent.sentCount} 位好友，没有更多可邀请的好友` : '当前没有可邀请的好友');
+        }
+        const specified = Array.isArray(input?.gids) && String(input?.mode || '') !== 'random';
+        let targets: number[];
+        if (specified) {
+            const wanted = Array.from(new Set((input.gids as any[]).map(v => num(v)).filter(v => v > 0)));
+            if (wanted.length === 0) return fail('请先勾选要邀请的好友');
+            if (wanted.length > MAX_INVITE_COUNT_LIMIT) return fail(`一次最多邀请 ${MAX_INVITE_COUNT_LIMIT} 位好友`);
+            const pool = new Set(sent.invitableGids);
+            const invalid = wanted.filter(gid => !pool.has(gid));
+            if (invalid.length > 0) return fail(`所选好友中有 ${invalid.length} 位当前不可邀请或已邀请，请刷新后重新勾选`);
+            targets = wanted;
+        } else {
+            targets = pickRandomInviteTargets(sent.invitableGids, maxCount);
+        }
+        await sendTravelInvite(targets);
+        const departedAt = num(info?.pets?.departed_at);
+        if (departedAt > 0) rt.lastInvitedDepartedAt = departedAt;
+        rt.inviteFailUntil = 0;
+        const accountId = process.env.FARM_ACCOUNT_ID || '';
+        try { require('./travel-data').recordTravelInvite(accountId, targets.length); } catch { /* ignore */ }
+        log(`川蜀纪行：手动${specified ? '指定' : '随机'}向 ${targets.length} 位好友发送同行邀请`, { result: 'ok' });
+        const status = await getTravelActivityStatus().catch(() => null);
+        return { invited: true, count: targets.length, mode: specified ? 'manual' : 'random', message: `已${specified ? '' : '随机'}向 ${targets.length} 位好友发送同行邀请`, status };
+    } catch (e: any) {
+        return fail('发送同行邀请失败：' + (e?.message || e));
+    }
+}
+
+async function inviteTravelManuallyExclusive(input: any = {}): Promise<any> {
+    try {
+        return await require('./automation-lock').runExclusiveAutomationTask('travel_invite', () => inviteTravelManually(input));
+    } catch {
+        return inviteTravelManually(input);
+    }
+}
+
 module.exports = {
+    DEFAULT_TRAVEL_DEPART,
+    normalizeTravelDepart,
+    chooseAutoItems,
+    petListDto,
+    petStatusText,
+    departTravelManually: departTravelManuallyExclusive,
+    inviteTravelManually: inviteTravelManuallyExclusive,
+    getTravelMap,
+    listSentInvites,
+    sendTravelInvite,
+    formatRemainSec,
+    pickRandomInviteTargets,
+    setInviteRandom,
     TRAVEL_SERVICE,
     BATTLE_PASS_FALLBACK_ID,
     BATTLE_PASS_CLAIM_OPERATE,

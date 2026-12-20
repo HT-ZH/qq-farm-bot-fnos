@@ -32,6 +32,8 @@ const props = withDefaults(defineProps<{
   panel?: 'automation' | 'strategy'
   /** 页面级统一保存时隐藏表单自带的底部按钮。 */
   hideSave?: boolean
+  /** 策略页「农场」：卡片单栏上下排列（与牧场策略页一致），不再左右两栏。 */
+  singleColumn?: boolean
   ranchAnimalOptions?: Array<{ value: number, label: string, kind: string }>
   ranchAnimalOptionsLoading?: boolean
   ranchAnimalOptionsError?: string
@@ -40,7 +42,7 @@ const props = withDefaults(defineProps<{
   saving: boolean
   fertilizerLandTypeOptions: Array<{ label: string, value: string }>
   fertilizerOptions: Array<{ label: string, value: string }>
-}>(), { inRanch: false, panel: 'automation', ranchAnimalOptions: () => [], accountId: '', connected: false })
+}>(), { inRanch: false, panel: 'automation', ranchAnimalOptions: () => [], accountId: '', connected: false, singleColumn: false })
 
 const emit = defineEmits<{
   save: []
@@ -126,8 +128,8 @@ function addRabbitManualGid() {
   rabbitManualGid.value = ''
 }
 
-watch(() => [props.accountId, settings.value.automation.friend, settings.value.automation.friend_rabbit], () => {
-  if (props.accountId && settings.value.automation.friend && settings.value.automation.friend_rabbit)
+watch(() => [props.accountId, settings.value.automation.friend, settings.value.automation.friend_rabbit, settings.value.automation.friend_golden_bug], () => {
+  if (props.accountId && settings.value.automation.friend && (settings.value.automation.friend_rabbit || settings.value.automation.friend_golden_bug))
     void loadRabbitFriends()
 }, { immediate: true })
 const ripeningEnabled = computed(() => ripeningOnly.value || settings.value.automation.fertilizer === 'smart')
@@ -179,7 +181,7 @@ const ranchFeedStages = [
 
 <template>
   <div class="space-y-4">
-    <div class="automation-card-layout" :class="{ 'automation-card-layout--single': inRanch }">
+    <div class="automation-card-layout" :class="{ 'automation-card-layout--single': inRanch || singleColumn }">
       <div v-if="inRanch" class="automation-card-column">
         <section class="farm-card rounded-2xl p-4">
           <div class="mb-4 flex items-start gap-3">
@@ -582,16 +584,22 @@ const ranchFeedStages = [
                 <BaseSwitch v-model="settings.automation.friend_rabbit" class="automation-setting-item" label="自动给好友放小兔子" />
               </div>
               <div class="automation-setting-item">
+                <BaseSwitch v-model="settings.automation.friend_golden_bug" class="automation-setting-item" label="自动给好友放黄金虫" />
+              </div>
+              <div class="automation-setting-item">
                 <BaseSwitch v-model="settings.automation.friend_help_exp_limit" class="automation-setting-item" label="经验满不帮忙" />
               </div>
               <div class="automation-setting-item">
                 <BaseSwitch v-model="settings.automation.friend_help_protect_dog_ignore_exp_limit" class="automation-setting-item" label="护主犬经验满仍帮忙" />
               </div>
             </div>
-            <div v-if="settings.automation.friend_rabbit" class="mt-3 rounded-lg bg-white/70 p-3 dark:bg-gray-900/40">
+            <p v-if="settings.automation.friend_golden_bug" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              黄金虫会放到下面「放兔子好友」选定的好友农场里（不选则所有好友），每位好友每天最多放 1 个，放在一块未成熟的作物上。
+            </p>
+            <div v-if="settings.automation.friend_rabbit || settings.automation.friend_golden_bug" class="mt-3 rounded-lg bg-white/70 p-3 dark:bg-gray-900/40">
               <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <div class="text-xs text-blue-700 font-medium dark:text-blue-300">
-                  放兔子好友（不选则给所有好友放）
+                  放兔子 / 黄金虫好友（不选则给所有好友放）
                 </div>
                 <div class="flex gap-2">
                   <BaseButton variant="secondary" size="sm" :loading="rabbitFriendsLoading" @click="loadRabbitFriends(true)">

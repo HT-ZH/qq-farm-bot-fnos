@@ -1505,6 +1505,12 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'getTravelActivityStatus':
                     result = await require('../services/travel-activity').getTravelActivityStatus();
                     break;
+                case 'departTravel':
+                    result = await require('../services/travel-activity').departTravelManually(args[0] || {});
+                    break;
+                case 'inviteTravel':
+                    result = await require('../services/travel-activity').inviteTravelManually(args[0] || {});
+                    break;
                 case 'getCurrentQingMeiActivity':
                     result = await require('../services/activity-center').getCurrentQingMeiActivity();
                     break;

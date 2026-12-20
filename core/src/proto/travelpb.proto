@@ -18,6 +18,7 @@ message TravelUnlockState {
 
 message TravelPetMood {
     int64 pet_id = 1;
+    // 2026-12-20 新 HAR 确认：value 为休息/疲劳结束的 Unix 秒级时间戳（0 或已过期表示未在休息）
     int64 value = 2;
 }
 
@@ -94,7 +95,7 @@ message TravelFlag {
 message TravelInfo {
     TravelUnlockState unlock = 1;
     TravelPets pets = 2;
-    int64 busy = 3;
+    int64 busy = 3; // 旅行序号/计数（1、2、3…，空闲时不出现）
     TravelPlacedItems placed = 4;
     TravelSettleReward settle = 5;
     TravelPendingSlot pending = 6;
@@ -163,11 +164,28 @@ message PlaceItemReply {
     TravelInfo info = 1;
 }
 
+message TravelMapCity {
+    int64 city_id = 1;
+    int64 unlocked_at = 2;
+    int64 visit_count = 3;
+    bytes extra = 5;
+}
 message GetMapRequest {}
-message GetMapReply {}
+message GetMapReply {
+    repeated TravelMapCity cities = 1;
+}
 
+message TravelSentInviteEntry {
+    int64 gid = 1;
+    int64 invited = 2;    // 1 = 已发出邀请
+    int64 field_3 = 3;
+    int64 field_4 = 4;
+    int64 can_invite = 5; // 1 = 可邀请
+}
 message ListSentInvitesRequest {}
-message ListSentInvitesReply {}
+message ListSentInvitesReply {
+    repeated TravelSentInviteEntry entries = 1;
+}
 
 message ListReceivedInvitesRequest {}
 message ListReceivedInvitesReply {}
