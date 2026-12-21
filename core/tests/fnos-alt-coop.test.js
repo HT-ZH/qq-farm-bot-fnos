@@ -14,7 +14,7 @@ process.env.FARM_ACCOUNT_ID = '5';
 const dist = rel => require.resolve(path.join('..', 'dist', rel));
 const NOW = 1_792_000_000;
 const MY_GID = 1001;
-const MASTER = 1280585737;
+const MASTER = 900000106;
 const OTHER = 4300000888;
 const logs = [];
 const calls = [];
@@ -112,7 +112,7 @@ test('不偷大号的菜：大号不偷，其他好友照偷；帮大号照常',
     assert.ok(!calls.some(c => c.startsWith(`steal:${MASTER}`)), calls.join('\n'));
     assert.ok(calls.includes(`steal:${OTHER}:1`), calls.join('\n'));
     assert.ok(calls.some(c => c.startsWith(`help:${MASTER}:`)), calls.join('\n'));
-    assert.ok(logs.some(l => l.startsWith('小号|大号 Maksim(1280585737) 有 1 块可偷，按「不偷大号的菜」跳过')), logs.join('\n'));
+    assert.ok(logs.some(l => l.startsWith('小号|大号 Maksim(900000106) 有 1 块可偷，按「不偷大号的菜」跳过')), logs.join('\n'));
 });
 
 test('只给大号放捣乱：其他好友不放；「自动捣乱」关着也对大号放；帮大号只帮只缺水的地；10 分钟内不重复专门进大号农场', async () => {

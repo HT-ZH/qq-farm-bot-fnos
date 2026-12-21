@@ -66,7 +66,7 @@ test('牧场今日汇总文字', () => {
 })
 
 test('农场今日汇总文字', () => {
-  const parts = m.fnosFarmSummaryParts({ steal: { times: 5, friends: ['琳琳', '小果'], items: { 白萝卜: 4, 胡萝卜: 1 } }, harvest: 6, fertilize: 5, plant: 3, helpWeed: 1, helpWater: 2, putWeed: 1 })
+  const parts = m.fnosFarmSummaryParts({ steal: { times: 5, friends: ['测试好友乙', '测试好友丙'], items: { 白萝卜: 4, 胡萝卜: 1 } }, harvest: 6, fertilize: 5, plant: 3, helpWeed: 1, helpWater: 2, putWeed: 1 })
   assert.equal(parts.steal, '偷取 5 次（2 位好友）：白萝卜×4、胡萝卜×1')
   assert.deepEqual(parts.actions, ['收获 6', '施肥 5', '种植 3', '除草 1', '浇水 2', '放草 1'])
   assert.equal(m.fnosFarmSummaryParts(null).steal, '偷取 0 次')
