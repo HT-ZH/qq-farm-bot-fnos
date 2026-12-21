@@ -1693,3 +1693,179 @@ test('真实抓包：休息结束后比熊犬恢复空闲可派出', async () =>
     assert.equal(bichon.available, true);
     assert.equal(bichon.statusText, '空闲');
 });
+
+// ---- 2026-12-22 调度修复：5 分钟定期检查、提前唤醒不被节流吞掉、农忙 30 秒补跑 ----
+const schedFlags = { idle: false, misc: false };
+mock('services/fnos-quiet-priority', { isFnosIdleActive: () => schedFlags.idle });
+mock('services/fnos-timetable', { miscShouldWait: () => schedFlags.misc });
+
+function fakeScheduler() {
+    const tasks = new Map();
+    return {
+        tasks,
+        setTimeoutTask(name, delay, fn) { tasks.set(name, { kind: 'timeout', delay, fn }); },
+        setIntervalTask(name, delay, fn) { tasks.set(name, { kind: 'interval', delay, fn }); },
+        clear(name) { tasks.delete(name); },
+    };
+}
+async function fireTask(sched, name) {
+    const t = sched.tasks.get(name);
+    assert.ok(t, `没有定时任务 ${name}`);
+    if (t.kind === 'timeout') sched.tasks.delete(name);
+    await t.fn();
+}
+const runExcl = async (_name, fn) => fn();
+const methods = () => net.calls.map(c => c.method);
+
+function travelingInfo(returnInSec) {
+    return travelInfo({
+        busy: 1,
+        pets: { statuses: [{ pet_id: 90003, status: 2 }], departed_at: clock.sec, return_at: clock.sec + returnInSec },
+        bag: [{ item_id: 70110003, count: 2 }],
+    });
+}
+function returnedNoFoodInfo() {
+    return noFoodInfo(12, [30001, 30004, 30005, 30008, 30009, 30012], {
+        pets: { statuses: [{ pet_id: 90003, status: 3 }] },
+        settle: { rewards: [{ reward_type: 5, payload: { item: { id: 1103, count: 240 } } }] },
+        bag: [{ item_id: 70110003, count: 2 }],
+    });
+}
+function claimToIdleNoFood() {
+    const after = noFoodInfo(12, [30001, 30004, 30005, 30008, 30009, 30012], {
+        pets: { moods: [{ pet_id: 90003, value: 1 }], statuses: [{ pet_id: 90003, status: 0 }] },
+        bag: [{ item_id: 70110003, count: 2 }],
+    });
+    net.raw = {
+        ClaimSettle: Buffer.from(types.ClaimSettleReply.encode({
+            info: after,
+            settle: { rewards: [{ reward_type: 5, payload: { item: { id: 1103, count: 240 } } }] },
+        }).finish()),
+        afterClaim: Buffer.from(types.GetTravelInfoReply.encode({ info: after }).finish()),
+    };
+}
+
+test('调度：定期检查间隔为 5 分钟', () => {
+    resetNew();
+    schedFlags.idle = false; schedFlags.misc = false;
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'travel-activity.ts'), 'utf8');
+    assert.match(src, /const CHECK_INTERVAL_MS = 5 \* 60 \* 1000/);
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    assert.equal(sched.tasks.get('travel_auto').delay, 5 * 60 * 1000);
+});
+
+test('调度：返程提前唤醒在 5 分钟节流内也会执行，领返程奖励 → 自动买金币食物 → 出发', async () => {
+    resetNew();
+    schedFlags.idle = false; schedFlags.misc = false;
+    net.passState = 3;
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    net.info = travelingInfo(60);
+    await fireTask(sched, 'travel_auto_first');
+    assert.ok(methods().includes('GetTravelInfo'));
+    const follow = sched.tasks.get('travel_auto_follow');
+    assert.ok(follow, '旅行中应安排返程后的提前唤醒');
+    assert.equal(follow.delay, 60 * 1000 + 15 * 1000);
+
+    // 宠物已返程待领，背包没有食物；此时距上次检查远不到 5 分钟
+    clock.sec += 75;
+    net.info = returnedNoFoodInfo();
+    claimToIdleNoFood();
+    net.calls = [];
+    // 对照：普通（非 force）调用在节流期内会被丢弃
+    const throttled = await travel.runTravelTick(Date.now());
+    assert.equal(throttled.claimedReturn, false);
+    assert.equal(net.calls.length, 0);
+
+    await fireTask(sched, 'travel_auto_follow');
+    assert.ok(methods().includes('ClaimSettle'), methods().join(','));
+    assert.deepEqual(net.buyRequests, [{ goodsId: 30009, count: 1 }]);
+    assert.ok(methods().includes('PlaceItem'), methods().join(','));
+    assert.ok(methods().indexOf('ClaimSettle') < methods().indexOf('BuyGoods'));
+    assert.ok(methods().indexOf('BuyGoods') < methods().indexOf('PlaceItem'));
+});
+
+test('调度：返程领奖后宠物在休息，休息结束的提前唤醒会准点出发', async () => {
+    resetNew();
+    schedFlags.idle = false; schedFlags.misc = false;
+    net.passState = 3;
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    net.info = returnedNoFoodInfo();
+    const restEnd = clock.sec + 120;
+    const after = travelInfo({
+        pets: { moods: [{ pet_id: 90003, value: restEnd }], statuses: [{ pet_id: 90003, status: 0 }] },
+        bag: [{ item_id: 8010011, count: 2 }, { item_id: 70110003, count: 2 }],
+    });
+    net.raw = {
+        ClaimSettle: Buffer.from(types.ClaimSettleReply.encode({ info: after, settle: { rewards: [] } }).finish()),
+        afterClaim: Buffer.from(types.GetTravelInfoReply.encode({ info: after }).finish()),
+    };
+    await fireTask(sched, 'travel_auto_first');
+    assert.ok(methods().includes('ClaimSettle'));
+    assert.ok(!methods().includes('PlaceItem'));
+    const follow = sched.tasks.get('travel_auto_follow');
+    assert.ok(follow, '休息中应安排休息结束后的提前唤醒');
+    assert.equal(follow.delay, 120 * 1000 + 15 * 1000);
+
+    clock.sec = restEnd + 15;
+    net.raw = null;
+    net.info = travelInfo({ bag: [{ item_id: 8010011, count: 2 }, { item_id: 70110003, count: 2 }] });
+    net.calls = [];
+    await fireTask(sched, 'travel_auto_follow');
+    assert.ok(methods().includes('PlaceItem'), methods().join(','));
+});
+
+test('调度：撞上农忙时不丢整轮，30 秒后补跑；补跑仍农忙则继续 30 秒后重试', async () => {
+    resetNew();
+    schedFlags.idle = false; schedFlags.misc = true;
+    net.passState = 3;
+    net.info = travelInfo();
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    await fireTask(sched, 'travel_auto_first');
+    assert.equal(net.calls.length, 0);
+    assert.equal(sched.tasks.get('travel_auto_follow')?.delay, 30 * 1000);
+
+    await fireTask(sched, 'travel_auto_follow');
+    assert.equal(net.calls.length, 0);
+    assert.equal(sched.tasks.get('travel_auto_follow')?.delay, 30 * 1000, '补跑再撞农忙继续 30 秒后重试');
+
+    schedFlags.misc = false;
+    await fireTask(sched, 'travel_auto_follow');
+    assert.ok(methods().includes('PlaceItem'), methods().join(','));
+});
+
+test('调度：返程提前唤醒撞上农忙时 30 秒后补跑并领奖出发', async () => {
+    resetNew();
+    schedFlags.idle = false; schedFlags.misc = false;
+    net.passState = 3;
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    net.info = travelingInfo(60);
+    await fireTask(sched, 'travel_auto_first');
+    clock.sec += 75;
+    net.info = returnedNoFoodInfo();
+    claimToIdleNoFood();
+    net.calls = [];
+    schedFlags.misc = true;
+    await fireTask(sched, 'travel_auto_follow');
+    assert.equal(net.calls.length, 0);
+    assert.equal(sched.tasks.get('travel_auto_follow')?.delay, 30 * 1000);
+    schedFlags.misc = false;
+    await fireTask(sched, 'travel_auto_follow');
+    assert.ok(methods().includes('ClaimSettle'), methods().join(','));
+    assert.ok(methods().includes('PlaceItem'), methods().join(','));
+});
+
+test('调度：空闲静默时跳过且不安排补跑', async () => {
+    resetNew();
+    schedFlags.idle = true; schedFlags.misc = false;
+    const sched = fakeScheduler();
+    travel.startTravelAuto(sched, runExcl);
+    await fireTask(sched, 'travel_auto_first');
+    assert.equal(net.calls.length, 0);
+    assert.equal(sched.tasks.has('travel_auto_follow'), false);
+    schedFlags.idle = false;
+});

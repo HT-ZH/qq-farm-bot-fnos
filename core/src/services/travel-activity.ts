@@ -18,11 +18,12 @@ const BATTLE_PASS_FALLBACK_ID = '2026122501';
 const BATTLE_PASS_CLAIM_OPERATE = 76;
 const INITIAL_ITEM_ALREADY_CLAIMED = 1049017;
 const UNLOCK_LEVEL = 30;
-const CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const CHECK_INTERVAL_MS = 5 * 60 * 1000; // 2026-12-22 定期检查由 30 分钟缩短为 5 分钟
 const FIRST_TICK_DELAY_MS = 22 * 1000;
 const RETURN_SLACK_MS = 15 * 1000;
 const PLACE_SETTLE_MS = 2500;
 const RETRY_MS = 10 * 60 * 1000;
+const MISC_WAIT_RETRY_MS = 30 * 1000; // 撞上农忙（30 秒内有收获 / 偷菜等到点）时 30 秒后补跑，不丢整轮
 
 const TRAVEL_FOOD_IDS = new Set([
     8010011, 8010014, 8010021, 8010024, 8010031, 8010034, 8010041, 8010044, 8010051, 8010054,
@@ -688,8 +689,9 @@ async function checkTravelLevelBonus(info: any): Promise<boolean> {
 function scheduleTravelFollowUp(delayMs: number): void {
     if (!activeScheduler || delayMs <= 0) return;
     try {
+        // 2026-12-22 提前唤醒走 followTick（force），否则会被 runTravelTick 的 rt.nextAt / rt.travelNextAt 节流吞掉
         activeScheduler.setTimeoutTask('travel_auto_follow', delayMs, () => (
-            activeTick ? activeTick() : Promise.resolve(null)
+            activeFollowTick ? activeFollowTick() : (activeTick ? activeTick() : Promise.resolve(null))
         ));
     } catch { /* ignore */ }
 }
@@ -921,6 +923,7 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
 
 let activeScheduler: any = null;
 let activeTick: (() => Promise<any>) | null = null;
+let activeFollowTick: (() => Promise<any>) | null = null;
 
 function startTravelAuto(scheduler: any, runExclusive: (name: string, fn: () => Promise<any>) => Promise<any>): void {
     rt.lastLog = '';
@@ -931,13 +934,27 @@ function startTravelAuto(scheduler: any, runExclusive: (name: string, fn: () => 
     rt.inviteFailUntil = 0;
     rt.lastInvitedDepartedAt = 0;
     rt.buyFoodFailUntil = 0;
-    const skip = () => {
-        try { if (require('./fnos-quiet-priority').isFnosIdleActive()) return true; } catch { /* ignore */ }
+    const quietIdle = () => {
+        try { return !!require('./fnos-quiet-priority').isFnosIdleActive(); } catch { return false; }
+    };
+    const miscWait = () => {
         try { return !!require('./fnos-timetable').miscShouldWait(); } catch { return false; }
     };
-    const tick = () => (skip() ? Promise.resolve(null) : runExclusive('travel_auto', () => runTravelTick())).catch(() => null);
+    // 空闲静默时本次跳过（保持原行为）；撞上农忙时不丢这一轮，30 秒后补跑（补跑再撞上农忙会继续 30 秒后重试）
+    const gate = (run: () => Promise<any>) => {
+        if (quietIdle()) return Promise.resolve(null);
+        if (miscWait()) {
+            scheduleTravelFollowUp(MISC_WAIT_RETRY_MS);
+            return Promise.resolve(null);
+        }
+        return runExclusive('travel_auto', run);
+    };
+    const tick = () => gate(() => runTravelTick()).catch(() => null);
+    // 返程 + 15 秒 / 休息结束 + 15 秒 / 放置后 2.5 秒 / 农忙 30 秒补跑：准点执行，不受定期间隔节流
+    const followTick = () => gate(() => runTravelTick(Date.now(), { force: true })).catch(() => null);
     activeScheduler = scheduler;
     activeTick = tick;
+    activeFollowTick = followTick;
     scheduler.setTimeoutTask('travel_auto_first', FIRST_TICK_DELAY_MS, tick);
     scheduler.setIntervalTask('travel_auto', CHECK_INTERVAL_MS, tick);
 }
