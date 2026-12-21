@@ -1514,6 +1514,9 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'buyTravelGoods':
                     result = await require('../services/travel-activity').buyTravelGoodsManually(args[0] || {});
                     break;
+                case 'claimTravelReturn':
+                    result = await require('../services/travel-activity').claimTravelReturnManually();
+                    break;
                 case 'clearTravelRedDot':
                     result = await require('../services/travel-activity').clearTravelRedDot(args[0] || {});
                     break;

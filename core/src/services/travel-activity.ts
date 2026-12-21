@@ -51,6 +51,7 @@ const rt: {
 const INVITE_WINDOW_SEC = 60 * 60; // TravelBase.invite_minutes = 60
 const INVITE_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_INVITE_COUNT_LIMIT = 20;
+const INVITE_ONE_AT_A_TIME_CODE = 1049021; // SendInvite 一次请求带多个 gid 时服务端返回「一次最多邀请1人」
 
 /**
  * 宠物旅行携带物品配置（账号级）：
@@ -585,10 +586,34 @@ async function listSentInvites(): Promise<{ sentCount: number; invitableGids: nu
     return { sentCount: invitedGids.length, invitableGids, invitedGids, totalEntries: entries.length };
 }
 
-async function sendTravelInvite(gids: number[]): Promise<any> {
+/**
+ * 发送同行邀请。
+ * 真实抓包（2026-12-19 / 2026-12-20）：游戏客户端每次 SendInvite 只带 1 个 gid，邀请多位好友时逐个发送；
+ * 一次请求带多个 gid 会被服务端拒绝：code=1049021「一次最多邀请1人」。
+ * 因此这里始终逐个发送，每位好友一次请求；某一位失败不影响已成功的邀请，记录失败原因后继续。
+ */
+async function sendTravelInvitesOneByOne(gids: number[]): Promise<{ invited: number[]; failed: Array<{ gid: number; error: any }> }> {
     const { types } = require('../utils/proto');
     const clean = Array.from(new Set((Array.isArray(gids) ? gids : []).map(v => num(v)).filter(v => v > 0)));
-    return sendTravel('SendInvite', types.SendInviteRequest, { gids: clean });
+    const invited: number[] = [];
+    const failed: Array<{ gid: number; error: any }> = [];
+    for (const gid of clean) {
+        try {
+            await sendTravel('SendInvite', types.SendInviteRequest, { gids: [gid] });
+            invited.push(gid);
+        } catch (e: any) {
+            failed.push({ gid, error: e });
+        }
+    }
+    return { invited, failed };
+}
+
+function inviteErrorText(e: any): string {
+    const text = String(e?.message || e || '');
+    if (num(e?.code) === INVITE_ONE_AT_A_TIME_CODE || /1049021|一次最多邀请\s*1\s*人/.test(text)) {
+        return '服务端限制每次只能邀请 1 位好友（一次最多邀请1人）';
+    }
+    return text;
 }
 
 function inviteWindowRemainSec(info: any, serverSec: number): number {
@@ -613,16 +638,19 @@ async function maybeAutoInvite(info: any, serverSec: number, nowMs: number, depa
             return 0;
         }
         const targets = pickRandomInviteTargets(sent.invitableGids, remainingQuota);
-        await sendTravelInvite(targets);
+        // 每次 SendInvite 只带 1 个 gid，逐个发送
+        const outcome = await sendTravelInvitesOneByOne(targets);
+        if (outcome.invited.length === 0 && outcome.failed.length > 0) throw outcome.failed[0].error;
         if (departedAt > 0) rt.lastInvitedDepartedAt = departedAt;
         rt.inviteFailUntil = 0;
         const accountId = process.env.FARM_ACCOUNT_ID || '';
-        try { require('./travel-data').recordTravelInvite(accountId, targets.length); } catch { /* ignore */ }
-        log(`川蜀纪行：已自动向 ${targets.length} 位好友发送同行邀请`, { result: 'ok' });
-        return targets.length;
+        try { require('./travel-data').recordTravelInvite(accountId, outcome.invited.length); } catch { /* ignore */ }
+        log(`川蜀纪行：已自动向 ${outcome.invited.length} 位好友发送同行邀请（逐个发送）`
+            + (outcome.failed.length > 0 ? `，另有 ${outcome.failed.length} 位发送失败：${inviteErrorText(outcome.failed[0].error)}` : ''), { result: 'ok' });
+        return outcome.invited.length;
     } catch (e: any) {
         rt.inviteFailUntil = nowMs + INVITE_FAIL_COOLDOWN_MS;
-        logOnce(`川蜀纪行：自动发送同行邀请失败：${e?.message || e}，10 分钟后再试`, { result: 'error' }, true);
+        logOnce(`川蜀纪行：自动发送同行邀请失败：${inviteErrorText(e)}，10 分钟后再试`, { result: 'error' }, true);
         return 0;
     }
 }
@@ -709,6 +737,7 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
     }
 
     try {
+        await activatePendingPetCards();
         let info = await getTravelInfo();
         if (hasClaimableInitialItems(info)) {
             try {
@@ -954,6 +983,71 @@ function stackDto(stack: any) {
     return { itemId, name: itemName(itemId), count: num(stack?.count) };
 }
 
+
+// ===== 已获得但尚未激活的宠物卡 =====
+// 宠物商店买到的是「宠物卡」（与宠物同 ID 的背包道具），需要在宠物页激活（DogService.ActivateDog 消耗卡片）
+// 后才算已获得；GetTravelInfo.pets 只列出已获得（已激活）的宠物。
+// 因此买了新宠物但没激活时，川蜀纪行会认为没有这只宠物（甚至提示没有空闲宠物）。
+// 这里在读取宠物旅行状态前，把背包里有卡、尚未激活的宠物自动激活（只激活背包里确实有卡的宠物，幂等）。
+
+function bagPetCardIds(bagReply: any): Set<number> {
+    const ids = new Set<number>();
+    try {
+        const items = bagReply?.item_bag?.items?.length ? bagReply.item_bag.items : (bagReply?.items || []);
+        for (const item of items) {
+            const id = num(item?.id);
+            const locked = item?.locked === true || item?.locked === 1 || item?.locked === '1';
+            if (id >= 90000 && id < 91000 && !locked && num(item?.count) > 0) ids.add(id);
+        }
+    } catch { /* ignore */ }
+    return ids;
+}
+
+/**
+ * 自动激活背包中尚未激活的宠物卡。
+ * 返回 { activated: 本次激活成功的宠物 ID, pending: 仍未激活（激活失败）的宠物 ID }。
+ * 任何读取失败都静默返回空结果，不影响川蜀纪行原有流程。
+ */
+async function activatePendingPetCards(): Promise<{ activated: number[]; pending: number[] }> {
+    const result = { activated: [] as number[], pending: [] as number[] };
+    try {
+        const { types } = require('../utils/proto');
+        const { sendMsgAsync } = require('../utils/network');
+        // 直接请求自己的 DogService.GetDogInfo（空请求体），不经过好友宠物查询逻辑
+        const { body: dogBody } = await sendMsgAsync('gamepb.dogpb.DogService', 'GetDogInfo', Buffer.alloc(0));
+        const dogReply: any = types.GetDogInfoReply.decode(dogBody);
+        const bagReply: any = await (async () => {
+            try {
+                const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', types.BagRequest.encode({}).finish());
+                return types.BagReply.decode(body);
+            } catch { return null; }
+        })();
+        const cards = bagPetCardIds(bagReply);
+        const currentDogId = num(dogReply?.current_dog_id);
+        const candidates: number[] = [];
+        for (const dog of Array.isArray(dogReply?.dogs) ? dogReply.dogs : []) {
+            const id = num(dog?.id);
+            if (id <= 0 || candidates.includes(id)) continue;
+            const owned = num(dog?.owned ?? dog?.field_7) === 1 || id === currentDogId;
+            if (owned) continue;
+            // 与宠物页一致：图鉴 field 6 = 1 或背包里有同 ID 宠物卡，视为可激活；但自动激活必须确认背包里确实有卡
+            if (cards.has(id)) candidates.push(id);
+        }
+        for (const id of candidates) {
+            try {
+                const body = types.ActivateDogRequest.encode(types.ActivateDogRequest.create({ dog_id: id })).finish();
+                await sendMsgAsync('gamepb.dogpb.DogService', 'ActivateDog', body);
+                result.activated.push(id);
+                log(`川蜀纪行：检测到背包中有未激活的宠物卡 ${petName(id)}，已自动激活`, { result: 'ok' });
+            } catch (e: any) {
+                result.pending.push(id);
+                logOnce(`川蜀纪行：自动激活宠物 ${petName(id)} 失败：${e?.message || e}，可在宠物页手动激活`, { result: 'error' }, true);
+            }
+        }
+    } catch { /* 宠物信息读取失败时不影响旅行状态 */ }
+    return result;
+}
+
 /**
  * 活动中心「川蜀纪行」详情页的只读状态：通行证进度与可领档位、宠物旅行状态、旅行背包。
  * 只查询，不做任何领取或放置。
@@ -1001,7 +1095,11 @@ async function getTravelActivityStatus(): Promise<any> {
             unlockedCount: tiers.filter((tier: any) => num(tier?.state) === 2 || num(tier?.state) === 3).length,
         };
     }
+    let pendingPetCards: number[] = [];
     try {
+        // 先激活背包里未激活的宠物卡，再读取旅行状态，保证新买的宠物能出现在宠物列表里
+        const petCards = await activatePendingPetCards();
+        pendingPetCards = petCards.pending;
         const info = await getTravelInfo();
         const statuses = petStatuses(info);
         let state = 'idle';
@@ -1023,6 +1121,8 @@ async function getTravelActivityStatus(): Promise<any> {
             departedAt: num(info?.pets?.departed_at) > 0 ? num(info?.pets?.departed_at) * 1000 : null,
             returnAt: num(info?.pets?.return_at) > 0 ? num(info?.pets?.return_at) * 1000 : null,
             initialItemsClaimable: hasClaimableInitialItems(info),
+            returnClaimPending: state === 'returned',
+            pendingSettleRewards: state === 'returned' ? pendingSettleRewards(info) : [],
             placedFood: stackDto(info?.placed?.food),
             placedGear: stackDto(info?.placed?.gear),
             bag: (Array.isArray(info?.bag) ? info.bag : []).map(stackDto).filter(Boolean).map((row: any) => ({ ...row, kind: bagKind(row.itemId) })),
@@ -1045,11 +1145,26 @@ async function getTravelActivityStatus(): Promise<any> {
             cardBook: extras.cardBook,
             diaries: extras.diaries,
             diariesError: extras.diariesError,
+            pendingPetCards: pendingPetCards.map(id => ({ petId: id, name: petName(id) })),
         };
     } catch (e: any) {
         result.travelError = '读取宠物旅行状态失败：' + (e?.message || e);
     }
     return result;
+}
+
+/** 返程待领奖励列表（含奖励类型：5 探险经验、1 物品/玩具、2 纪念卡）。 */
+function pendingSettleRewards(info: any): Array<{ itemId: number; name: string; count: number; rewardType: number }> {
+    if (!hasPendingSettle(info)) return [];
+    const entries = Array.isArray(info?.settle?.rewards) ? info.settle.rewards : [];
+    const out: Array<{ itemId: number; name: string; count: number; rewardType: number }> = [];
+    for (const entry of entries) {
+        const item = entry?.payload?.item;
+        const id = num(item?.id);
+        const count = num(item?.count);
+        if (id > 0 && count > 0) out.push({ itemId: id, name: itemName(id), count, rewardType: num(entry?.reward_type) });
+    }
+    return out;
 }
 
 const STATE_TEXT: Record<string, string> = {
@@ -1081,6 +1196,7 @@ async function departTravelManually(input: any): Promise<any> {
     const level = playerLevel();
     if (level > 0 && level < UNLOCK_LEVEL) return fail(`${UNLOCK_LEVEL} 级解锁宠物旅行，当前 ${level} 级`);
     try {
+        await activatePendingPetCards();
         let info = await getTravelInfo();
         if (hasClaimableInitialItems(info)) {
             try {
@@ -1222,17 +1338,32 @@ async function inviteTravelManually(input: any = {}): Promise<any> {
         } else {
             targets = pickRandomInviteTargets(sent.invitableGids, maxCount);
         }
-        await sendTravelInvite(targets);
+        // 服务端每次 SendInvite 只接受 1 个 gid（否则 code=1049021 一次最多邀请1人），多位好友逐个发送
+        const outcome = await sendTravelInvitesOneByOne(targets);
+        const okCount = outcome.invited.length;
+        if (okCount === 0 && outcome.failed.length > 0) {
+            return fail('发送同行邀请失败：' + inviteErrorText(outcome.failed[0].error));
+        }
         const departedAt = num(info?.pets?.departed_at);
         if (departedAt > 0) rt.lastInvitedDepartedAt = departedAt;
         rt.inviteFailUntil = 0;
         const accountId = process.env.FARM_ACCOUNT_ID || '';
-        try { require('./travel-data').recordTravelInvite(accountId, targets.length); } catch { /* ignore */ }
-        log(`川蜀纪行：手动${specified ? '指定' : '随机'}向 ${targets.length} 位好友发送同行邀请`, { result: 'ok' });
+        try { require('./travel-data').recordTravelInvite(accountId, okCount); } catch { /* ignore */ }
+        log(`川蜀纪行：手动${specified ? '指定' : '随机'}向 ${okCount} 位好友发送同行邀请`, { result: 'ok' });
         const status = await getTravelActivityStatus().catch(() => null);
-        return { invited: true, count: targets.length, mode: specified ? 'manual' : 'random', message: `已${specified ? '' : '随机'}向 ${targets.length} 位好友发送同行邀请`, status };
+        const failNote = outcome.failed.length > 0
+            ? `，另有 ${outcome.failed.length} 位发送失败：${inviteErrorText(outcome.failed[0].error)}`
+            : '';
+        return {
+            invited: okCount > 0,
+            count: okCount,
+            failedCount: outcome.failed.length,
+            mode: specified ? 'manual' : 'random',
+            message: `已${specified ? '' : '随机'}向 ${okCount} 位好友发送同行邀请${failNote}`,
+            status,
+        };
     } catch (e: any) {
-        return fail('发送同行邀请失败：' + (e?.message || e));
+        return fail('发送同行邀请失败：' + inviteErrorText(e));
     }
 }
 
@@ -1645,6 +1776,62 @@ async function loadTravelExtras(info: any): Promise<any> {
     };
 }
 
+/**
+ * 手动领取返程结算奖励（TravelService.ClaimSettle，空请求体）。
+ * 2026-12-21 抓包：领奖前比熊犬 statuses.status = 3 且 info.settle.rewards 非空；
+ * 领奖后 status 变 0，但 moods.value 仍是休息结束的秒级时间戳，因此领奖后该宠物进入「休息中」。
+ * 只领奖，不自动出发；不受「川蜀纪行自动控制」开关影响。
+ */
+async function claimTravelReturnManually(): Promise<any> {
+    const fail = async (message: string) => ({ claimed: false, message, status: await getTravelActivityStatus().catch(() => null) });
+    try {
+        const serverSec = nowSec();
+        const info = await getTravelInfo();
+        if (!isAwaitingReturnClaim(info, serverSec)) return fail('当前没有待领取的返程旅行奖励');
+        const returnedPet = petStatuses(info).find(row => row.status === 3) || petStatuses(info).find(row => row.status === 2);
+        const settled = await claimTravelReturnReward(info);
+        if (!settled.claimed) return fail('返程领奖协议不可用');
+        const settleObj = settled.settle || info?.settle;
+        const rewards = settleRewardItems(settleObj);
+        const accountId = process.env.FARM_ACCOUNT_ID || '';
+        try {
+            require('./travel-data').recordTravelSettlement(accountId, {
+                settledAt: serverSec * 1000,
+                rewards,
+                petId: returnedPet ? returnedPet.pet_id : 0,
+                petName: returnedPet ? petName(returnedPet.pet_id) : '宠物',
+            });
+        } catch { /* ignore */ }
+        rt.lastLog = '';
+        rt.travelNextAt = 0;
+        const rewardSummary = settleRewardText(settleObj);
+        log(`川蜀纪行：手动领取返程结算奖励${rewardSummary ? `：${rewardSummary}` : ''}`, { result: 'ok' });
+        const after = settled.info || await getTravelInfo().catch(() => null);
+        if (after) await checkTravelLevelBonus(after);
+        const status = await getTravelActivityStatus().catch(() => null);
+        const restingPet = returnedPet ? (status?.travel?.pets || []).find((p: any) => p.petId === returnedPet.pet_id && p.resting) : null;
+        const restNote = restingPet
+            ? `；${restingPet.name} 进入休息中${restingPet.restRemainSec > 0 ? `（约 ${formatRemainSec(restingPet.restRemainSec)}后可出发）` : ''}`
+            : '';
+        return {
+            claimed: true,
+            rewards,
+            message: `已领取返程旅行奖励${rewardSummary ? `：${rewardSummary}` : ''}${restNote}`,
+            status,
+        };
+    } catch (e: any) {
+        return fail('领取返程旅行奖励失败：' + (e?.message || e));
+    }
+}
+
+async function claimTravelReturnManuallyExclusive(): Promise<any> {
+    try {
+        return await require('./automation-lock').runExclusiveAutomationTask('travel_claim_return', () => claimTravelReturnManually());
+    } catch {
+        return claimTravelReturnManually();
+    }
+}
+
 module.exports = {
     DEFAULT_TRAVEL_DEPART,
     normalizeTravelDepart,
@@ -1655,7 +1842,7 @@ module.exports = {
     inviteTravelManually: inviteTravelManuallyExclusive,
     getTravelMap,
     listSentInvites,
-    sendTravelInvite,
+    sendTravelInvitesOneByOne,
     formatRemainSec,
     pickRandomInviteTargets,
     setInviteRandom,
@@ -1678,6 +1865,7 @@ module.exports = {
     placeTravelItem,
     claimBattlePass,
     claimTravelReturnReward,
+    claimTravelReturnManually: claimTravelReturnManuallyExclusive,
     runTravelTick,
     startTravelAuto,
     onTravelAutoConfigChanged,

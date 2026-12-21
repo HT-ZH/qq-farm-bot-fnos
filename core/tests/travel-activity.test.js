@@ -123,6 +123,10 @@ mock('utils/network', {
             return { body: types.ClaimInitialItemReply.encode({ info: net.info }).finish() };
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'ClaimSettle') {
+            if (net.raw && net.raw.ClaimSettle) {
+                if (net.raw.afterClaim) net.raw.GetTravelInfo = net.raw.afterClaim;
+                return { body: net.raw.ClaimSettle };
+            }
             const settled = net.info.settle || { rewards: [{ reward_type: 5, payload: { item: { id: 1103, count: 240 } } }] };
             net.info = travelInfo({
                 unlock: { unlocked: 2, exp: 40 },
@@ -181,6 +185,15 @@ mock('utils/network', {
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'SendInvite') {
             const req = types.SendInviteRequest.decode(body);
+            // 真实服务端：一次请求带多个 gid 返回 code=1049021「一次最多邀请1人」
+            if ((req.gids || []).length > 1) {
+                const err = new Error('gamepb.travelpb.TravelService.SendInvite 错误: code=1049021 一次最多邀请1人');
+                err.code = 1049021;
+                throw err;
+            }
+            if (net.inviteFailGids && net.inviteFailGids.includes(Number(req.gids[0]))) {
+                throw new Error('mock invite rejected');
+            }
             const invitedSet = new Set((req.gids || []).map(Number));
             net.sentInvites = (net.sentInvites || []).map(e => invitedSet.has(Number(e.gid)) ? { ...e, invited: 1 } : e);
             net.info = { ...net.info, travel_id: 'uuid-test-invite' };
@@ -206,6 +219,24 @@ mock('utils/network', {
             });
             return { body: types.PlaceItemReply.encode({ info: net.info }).finish() };
         }
+        if (service === 'gamepb.dogpb.DogService' && method === 'GetDogInfo') {
+            if (!net.dogs) throw new Error('unexpected GetDogInfo');
+            return { body: types.GetDogInfoReply.encode({ dogs: net.dogs, current_dog_id: net.currentDogId || 0 }).finish() };
+        }
+        if (service === 'gamepb.itempb.ItemService' && method === 'Bag') {
+            if (!net.dogs) throw new Error('unexpected Bag');
+            return { body: types.BagReply.encode({ item_bag: { items: net.bagItems || [] } }).finish() };
+        }
+        if (service === 'gamepb.dogpb.DogService' && method === 'ActivateDog') {
+            const req = types.ActivateDogRequest.decode(body);
+            const id = Number(req.dog_id);
+            (net.activateRequests = net.activateRequests || []).push(id);
+            if (net.activateError) throw new Error('mock activate failed');
+            net.dogs = (net.dogs || []).map(d => Number(d.id) === id ? { ...d, owned: 1, field_6: 0 } : d);
+            net.bagItems = (net.bagItems || []).filter(i => Number(i.id) !== id);
+            if (net.travelPetsAfterActivate) net.info = { ...net.info, pets: net.travelPetsAfterActivate };
+            return { body: types.ActivateDogReply.encode({ dog: { id, owned: 1 } }).finish() };
+        }
         throw new Error(`unexpected ${service}.${method}`);
     },
 });
@@ -213,6 +244,10 @@ mock('utils/network', {
 const store = require('../dist/models/store');
 const travel = require('../dist/services/travel-activity');
 const status = require('../dist/services/status');
+
+// 每次 SendInvite 请求里的 gid 列表（服务端要求每次只能 1 个）
+const inviteRequests = () => net.calls.filter(c => c.method === 'SendInvite').map(c => types.SendInviteRequest.decode(c.body).gids.map(Number));
+const invitedGids = () => inviteRequests().flat();
 
 test.before(() => loadProto());
 test.after(() => fs.rmSync(DATA_DIR, { recursive: true, force: true }));
@@ -226,6 +261,7 @@ function reset() {
     net.mapCities = [];
     net.sentInvites = [];
     net.rawSentInvitesBody = null;
+    net.raw = null;
     net.info = travelInfo({ initial_items: { claimable: 1, items: [{ item_id: 8010011, count: 3 }, { item_id: 70110003, count: 3 }] } });
     clock.sec = 1797668000;
     status.statusData.level = 35;
@@ -262,13 +298,14 @@ test('默认开启；有初始道具时领取，再选食物和玩具 PlaceItem 
     assert.deepEqual(net.calls.map(c => `${c.service}.${c.method}`), [
         'gamepb.activitypb.ActivityService.List',
         'gamepb.activitypb.ActivityService.Operate',
+        'gamepb.dogpb.DogService.GetDogInfo',
         'gamepb.travelpb.TravelService.GetTravelInfo',
         'gamepb.travelpb.TravelService.ClaimInitialItem',
         'gamepb.travelpb.TravelService.PlaceItem',
     ]);
     const operate = types.QueryActivityRequest.decode(net.calls[1].body);
     assert.equal(Number(operate.operate_type), 76);
-    const place = types.PlaceItemRequest.decode(net.calls[4].body);
+    const place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
     assert.equal(Number(place.food.item_id), 8010011);
     assert.equal(Number(place.food.count), 1);
     assert.equal(Number(place.gear.item_id), 70110003);
@@ -395,7 +432,7 @@ test('川蜀纪行详情页只读状态：通行证档位与旅行状态，不�
     assert.equal(status.pass.claimableCount, 1);
     assert.equal(status.travel.state, 'idle');
     assert.equal(status.travel.initialItemsClaimable, true);
-    assert.deepEqual(net.calls.map(c => c.method).sort(), ['GetCardBook', 'GetDiaries', 'GetMap', 'GetTravelInfo', 'GetTravelLevelBonus', 'List']);
+    assert.deepEqual(net.calls.map(c => c.method).sort(), ['GetCardBook', 'GetDiaries', 'GetDogInfo', 'GetMap', 'GetTravelInfo', 'GetTravelLevelBonus', 'List']);
 });
 
 // ===== 宠物旅行：手动出发 / 自动出发开关 / 携带物品选择 =====
@@ -737,8 +774,9 @@ test('自动与手动同行邀请：只邀未邀且可邀好友，遵守人数�
     let tick = await travel.runTravelTick(60e12, { force: true });
     assert.equal(tick.invitedCount, 2);
     const inviteCall = net.calls.find(c => c.method === 'SendInvite');
+    assert.ok(inviteRequests().every(g => g.length === 1), '每次 SendInvite 只能带 1 个 gid');
     assert.ok(inviteCall);
-    const inviteReq = types.SendInviteRequest.decode(inviteCall.body);
+    const inviteReq = { gids: invitedGids() };
     const invitedNow = inviteReq.gids.map(Number);
     assert.equal(invitedNow.length, 2);
     assert.equal(new Set(invitedNow).size, 2);
@@ -825,7 +863,7 @@ test('自动邀请按随机结果发送，而不是固定取列表前几位', as
         travel.setInviteRandom(null);
     }
     assert.equal(tick.invitedCount, 2);
-    let req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    let req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number), [10001, 10002]);
 
     // 随机源恒为 0：洗牌后为 [10002, 10003, 10004, 10001]，取前 2 个即 [10002, 10003]
@@ -852,7 +890,7 @@ test('自动邀请按随机结果发送，而不是固定取列表前几位', as
         travel.setInviteRandom(null);
     }
     assert.equal(tick.invitedCount, 2);
-    req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number), [10002, 10003]);
 
     // 手动邀请同样随机：随机源恒为 0 时取 [10002, 10003]
@@ -878,7 +916,7 @@ test('自动邀请按随机结果发送，而不是固定取列表前几位', as
         travel.setInviteRandom(null);
     }
     assert.equal(manual.invited, true, manual.message);
-    req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number), [10002, 10003]);
     store.applyConfigSnapshot({ travelDepart: { autoInvite: false, inviteMaxCount: 5 } }, { accountId: '7' });
 });
@@ -923,7 +961,7 @@ test('手动指定 gids：只邀请勾选的可邀好友；含已邀 / 不可邀
     assert.equal(res.invited, true, res.message);
     assert.equal(res.mode, 'manual');
     assert.equal(res.count, 2);
-    let req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    let req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number).sort(), [10002, 10004]);
 
     for (const bad of [[10001], [10005], [99999], [10003, 10001]]) {
@@ -952,7 +990,7 @@ test('手动随机邀请：不传 gids 或 mode=random 时随机抽取最多 max
     }
     assert.equal(res.invited, true, res.message);
     assert.equal(res.mode, 'random');
-    const req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    const req = { gids: invitedGids() };
     // 候选 [10002,10003,10004]，随机源恒 0 洗牌后 [10003,10004,10002]
     assert.deepEqual(req.gids.map(Number), [10003, 10004]);
     assert.match(res.message, /随机/);
@@ -1045,7 +1083,7 @@ test('手动 / 自动同行邀请在真实结构的 ListSentInvites 回包下可
     ]);
     let res = await travel.inviteTravelManually({ gids: [1000000006] });
     assert.equal(res.invited, true, res.message);
-    let req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    let req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number), [1000000006]);
 
     reset();
@@ -1060,7 +1098,7 @@ test('手动 / 自动同行邀请在真实结构的 ListSentInvites 回包下可
     ]);
     res = await travel.inviteTravelManually({ mode: 'random', maxCount: 5 });
     assert.equal(res.invited, true, res.message);
-    req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    req = { gids: invitedGids() };
     assert.deepEqual(req.gids.map(Number).sort(), [1000000001, 1000000006]);
 
     // 详情页候选列表同样能从真实结构回包中得到
@@ -1413,4 +1451,245 @@ test('详情附加数据失败时降级为空，不影响主页面', async () =>
     assert.match(status.travel.cardBook.error, /旅游纪念/);
     assert.deepEqual(status.travel.diaries, []);
     assert.match(status.travel.diariesError, /旅行日记/);
+});
+
+// ===== QQ-65：同行邀请每次只能 1 人 =====
+
+test('随机 / 指定多位好友邀请：每次 SendInvite 只带 1 个 gid，逐个发送，不再触发 1049021', async () => {
+    travelingInviteSetup();
+    travel.setInviteRandom(() => 0);
+    let res;
+    try {
+        res = await travel.inviteTravelManually({ mode: 'random', maxCount: 3 });
+    } finally {
+        travel.setInviteRandom(null);
+    }
+    assert.equal(res.invited, true, res.message);
+    assert.equal(res.count, 3);
+    const reqs = inviteRequests();
+    assert.equal(reqs.length, 3);
+    assert.ok(reqs.every(g => g.length === 1), JSON.stringify(reqs));
+    assert.deepEqual(reqs.flat().sort(), [10002, 10003, 10004]);
+
+    travelingInviteSetup();
+    res = await travel.inviteTravelManually({ gids: [10002, 10003] });
+    assert.equal(res.invited, true, res.message);
+    assert.equal(res.count, 2);
+    assert.deepEqual(inviteRequests(), [[10002], [10003]]);
+});
+
+test('多位邀请中某一位失败：其余照常发出，返回部分成功并说明失败人数', async () => {
+    travelingInviteSetup();
+    net.inviteFailGids = [10003];
+    try {
+        const res = await travel.inviteTravelManually({ gids: [10002, 10003, 10004] });
+        assert.equal(res.invited, true, res.message);
+        assert.equal(res.count, 2);
+        assert.equal(res.failedCount, 1);
+        assert.match(res.message, /另有 1 位发送失败/);
+        assert.deepEqual(inviteRequests(), [[10002], [10003], [10004]]);
+    } finally {
+        net.inviteFailGids = null;
+    }
+
+    travelingInviteSetup();
+    net.inviteFailGids = [10002];
+    try {
+        const res = await travel.inviteTravelManually({ gids: [10002] });
+        assert.equal(res.invited, false);
+        assert.match(res.message, /发送同行邀请失败/);
+    } finally {
+        net.inviteFailGids = null;
+    }
+});
+
+// ===== QQ-65：买到的新宠物是未激活的宠物卡，川蜀纪行只认已激活宠物 =====
+
+function petCardSetup() {
+    reset();
+    net.activateRequests = [];
+    net.activateError = false;
+    net.travelPetsAfterActivate = null;
+    // 已有斑点狗；新买的柯基还是背包里的宠物卡（未激活），旅行列表里没有它
+    net.dogs = [
+        { id: 90003, name: '斑点狗', owned: 1 },
+        { id: 90011, name: '柯基', field_6: 1 },
+        { id: 90021, name: '护主犬' },
+    ];
+    net.currentDogId = 90003;
+    net.bagItems = [{ id: 90011, count: 1 }];
+}
+
+test('详情页：背包里有未激活的宠物卡时先自动激活，再读取旅行状态，新宠物出现在宠物列表', async () => {
+    petCardSetup();
+    net.info = travelInfo({ pets: { statuses: [] } });
+    net.travelPetsAfterActivate = { statuses: [{ pet_id: 90011, status: 0 }] };
+    const detail = await travel.getTravelActivityStatus();
+    assert.deepEqual(net.activateRequests, [90011]);
+    assert.deepEqual(detail.travel.pets.map(p => p.petId), [90011]);
+    assert.deepEqual(detail.travel.pendingPetCards, []);
+    const activateAt = net.calls.findIndex(c => c.method === 'ActivateDog');
+    const travelAt = net.calls.map((c, i) => [c.method, i]).filter(([m]) => m === 'GetTravelInfo').map(([, i]) => i)[0];
+    assert.ok(activateAt >= 0 && activateAt < travelAt, '应先激活再读取旅行状态');
+});
+
+test('已获得的宠物、背包里没有卡的宠物不会被激活；激活失败时详情提示待激活宠物卡', async () => {
+    petCardSetup();
+    net.bagItems = [];
+    let detail = await travel.getTravelActivityStatus();
+    assert.deepEqual(net.activateRequests, []);
+
+    petCardSetup();
+    net.activateError = true;
+    detail = await travel.getTravelActivityStatus();
+    assert.deepEqual(net.activateRequests, [90011]);
+    assert.deepEqual(detail.travel.pendingPetCards.map(c => c.petId), [90011]);
+});
+
+test('手动出发与自动出发前也会激活未激活的宠物卡', async () => {
+    petCardSetup();
+    net.info = travelInfo({ pets: { statuses: [] }, bag: [{ item_id: 8010011, count: 1 }] });
+    net.travelPetsAfterActivate = { statuses: [{ pet_id: 90011, status: 0 }] };
+    const res = await travel.departTravelManually({ foodId: 8010011, gearId: 0, petId: 0 });
+    assert.deepEqual(net.activateRequests, [90011]);
+    assert.equal(res.departed, true, res.message);
+    const place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.equal(Number(place.pet_id), 90011);
+
+    petCardSetup();
+    net.info = travelInfo({ pets: { statuses: [] } });
+    net.travelPetsAfterActivate = { statuses: [{ pet_id: 90011, status: 0 }] };
+    store.applyConfigSnapshot({ travelAuto: true, travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0 } }, { accountId: '7' });
+    const tick = await travel.runTravelTick(90e12, { force: true });
+    assert.deepEqual(net.activateRequests, [90011]);
+    assert.equal(tick.placed, true, logs.join('\n'));
+});
+
+// ===== 2026-12-21 抓包：领取川蜀纪行返程奖励 + 比熊犬返程后「休息中」 =====
+// 原始回包字节已脱敏：去掉 TravelInfo field 11（同行好友资料：标识 / 昵称 / 头像）与 settle field 5（同行好友标识）。
+// 其余只含宠物 ID、物品 ID、状态与时间戳。
+const CAP_BEFORE_CLAIM = Buffer.from('0ad1060a05080210de0412580a0a08afbf051086dca3d9060a060891bf0510000a060892bf0510000a0a0893bf0510afd79ed9060a06089bbf0510001206089bbf051000120608afbf05100312060891bf05100012060892bf05100012060893bf051000180422040a0012002a461a03e2dc2a220c080512080a0608cf0810ae02220d080112090a0708b396b72110012218080212140a1208a2e16710015a0a1a0808afbf051093bf053208f5e0f401dae1f4013216120f08dae1f40110e6a3a3d906180120011a010428013a0708b396b7211004424008b1ea0118904e2801309bf2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423f08b4ea0118142801309ef2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b5ea0118904e30a5f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08b8ea01181430a8f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b9ea0118904e30aff2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08bcea01181430b2f2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08bdea0118904e30b9f2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c0ea01181430bcf2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08c1ea0118904e30c3f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c4ea01181430c6f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330', 'hex'); // GetTravelInfo：比熊犬 status=3，settle 待领
+const CAP_CLAIM_REPLY = Buffer.from('0a87060a050802108c0712580a06089bbf0510000a0a08afbf051086dca3d9060a060891bf0510000a060892bf0510000a0a0893bf0510afd79ed9061206089bbf051000120608afbf05100012060891bf05100012060892bf05100012060893bf05100022040a0012003216120f08dae1f40110e6a3a3d906180120011a010428013a0708b396b7211005424008b1ea0118904e2801309bf2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423f08b4ea0118142801309ef2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b5ea0118904e30a5f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08b8ea01181430a8f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b9ea0118904e30aff2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08bcea01181430b2f2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08bdea0118904e30b9f2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c0ea01181430bcf2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08c1ea0118904e30c3f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c4ea01181430c6f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa71202333012461a03e2dc2a220c080512080a0608cf0810ae02220d080112090a0708b396b72110012218080212140a1208a2e16710015a0a1a0808afbf051093bf053208f5e0f401dae1f401', 'hex'); // ClaimSettle 回包
+const CAP_AFTER_CLAIM = Buffer.from('0a87060a050802108c0712580a060892bf0510000a0a0893bf0510afd79ed9060a06089bbf0510000a0a08afbf051086dca3d9060a060891bf051000120608afbf05100012060891bf05100012060892bf05100012060893bf0510001206089bbf05100022040a0012003216120f08dae1f40110e6a3a3d906180120011a010428013a0708b396b7211005424008b1ea0118904e2801309bf2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423f08b4ea0118142801309ef2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b5ea0118904e30a5f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08b8ea01181430a8f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b9ea0118904e30aff2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08bcea01181430b2f2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08bdea0118904e30b9f2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c0ea01181430bcf2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08c1ea0118904e30c3f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c4ea01181430c6f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330', 'hex'); // 领奖后 GetTravelInfo：比熊犬 status=0，仍在休息
+const CAP_CLAIM_AT = 1797833602; // 抓包领奖时刻附近（北京时间 2026-12-21 16:13）
+const CAP_REST_END = 1797844486; // 比熊犬休息结束 2026-12-21 17:14:46（北京时间），秒级
+
+function captureSetup() {
+    reset();
+    net.passState = 3;
+    clock.sec = CAP_CLAIM_AT;
+    net.raw = { GetTravelInfo: CAP_BEFORE_CLAIM, ClaimSettle: CAP_CLAIM_REPLY, afterClaim: CAP_AFTER_CLAIM };
+}
+
+test('真实抓包：领奖前 GetTravelInfo 比熊犬 status=3、settle 含 3 项奖励；休息结束时间在 moods.value（秒）', () => {
+    const before = types.GetTravelInfoReply.decode(CAP_BEFORE_CLAIM).info;
+    const st = Object.fromEntries(before.pets.statuses.map(r => [Number(r.pet_id), Number(r.status)]));
+    assert.equal(st[90031], 3);
+    assert.equal(st[90001], 0);
+    const moods = Object.fromEntries(before.pets.moods.map(r => [Number(r.pet_id), Number(r.value)]));
+    assert.equal(moods[90031], CAP_REST_END);
+    assert.ok(moods[90031] < 1e11, '休息结束时间为秒级时间戳');
+    assert.ok(moods[90003] < CAP_CLAIM_AT, '斑点狗的休息时间已过期');
+    assert.equal(Number(before.busy), 4);
+    assert.deepEqual(before.settle.rewards.map(r => [Number(r.reward_type), Number(r.payload.item.id), Number(r.payload.item.count)]), [
+        [5, 1103, 302], [1, 70110003, 1], [2, 1700002, 1],
+    ]);
+    assert.equal(travel.isAwaitingReturnClaim(before, CAP_CLAIM_AT), true);
+    const claim = types.ClaimSettleReply.decode(CAP_CLAIM_REPLY);
+    assert.equal(claim.settle.rewards.length, 3);
+    assert.equal(Number(claim.info.unlock.exp), 908);
+    assert.equal(Number(before.unlock.exp), 606);
+    for (const row of claim.info.pets.statuses) assert.equal(Number(row.status), 0);
+    const afterMoods = Object.fromEntries(claim.info.pets.moods.map(r => [Number(r.pet_id), Number(r.value)]));
+    assert.equal(afterMoods[90031], CAP_REST_END, '领奖后比熊犬的休息结束时间保持不变');
+    assert.equal(types.ClaimSettleRequest.encode({}).finish().length, 0);
+});
+
+test('真实抓包：详情页领奖前显示返程待领与待领奖励；比熊犬标记已返程待领奖', async () => {
+    captureSetup();
+    const detail = await travel.getTravelActivityStatus();
+    assert.equal(detail.travel.state, 'returned');
+    assert.equal(detail.travel.returnClaimPending, true);
+    assert.deepEqual(detail.travel.pendingSettleRewards.map(r => [r.itemId, r.count, r.rewardType]), [[1103, 302, 5], [70110003, 1, 1], [1700002, 1, 2]]);
+    assert.equal(detail.travel.pendingSettleRewards[0].name, '探险经验');
+    const bichon = detail.travel.pets.find(p => p.petId === 90031);
+    assert.equal(bichon.name, '比熊犬');
+    assert.equal(bichon.statusText, '已返程，待领奖');
+    assert.equal(bichon.available, false);
+    assert.ok(!net.calls.some(c => c.method === 'ClaimSettle'), '详情页只读，不领奖');
+});
+
+test('真实抓包：领奖后比熊犬 status=0 但 moods 未到期 → 休息中并给出剩余倒计时，其他宠物空闲', async () => {
+    captureSetup();
+    net.raw.GetTravelInfo = CAP_AFTER_CLAIM;
+    const detail = await travel.getTravelActivityStatus();
+    assert.equal(detail.travel.state, 'idle');
+    assert.equal(detail.travel.returnClaimPending, false);
+    assert.deepEqual(detail.travel.pendingSettleRewards, []);
+    const bichon = detail.travel.pets.find(p => p.petId === 90031);
+    assert.equal(bichon.resting, true);
+    assert.equal(bichon.statusText, '休息中');
+    assert.equal(bichon.restRemainSec, CAP_REST_END - CAP_CLAIM_AT);
+    assert.equal(bichon.restEndAt, CAP_REST_END * 1000);
+    assert.equal(bichon.available, false);
+    assert.equal(bichon.unknownStatus, false);
+    const spot = detail.travel.pets.find(p => p.petId === 90003);
+    assert.equal(spot.resting, false, '已过期的休息时间不算休息中');
+    assert.equal(spot.available, true);
+    assert.equal(detail.travel.pets.filter(p => p.available).length, 4);
+});
+
+test('真实抓包：手动领取返程奖励发送空 ClaimSettle，返回奖励并提示比熊犬进入休息中，不自动出发', async () => {
+    captureSetup();
+    store.applyConfigSnapshot({ travelAuto: false }, { accountId: '7' });
+    const res = await travel.claimTravelReturnManually();
+    assert.equal(res.claimed, true, res.message);
+    const claimCalls = net.calls.filter(c => c.method === 'ClaimSettle');
+    assert.equal(claimCalls.length, 1);
+    assert.equal(claimCalls[0].body.length, 0);
+    assert.deepEqual(res.rewards.map(r => [r.itemId, r.count]), [[1103, 302], [70110003, 1], [1700002, 1]]);
+    assert.match(res.message, /已领取返程旅行奖励/);
+    assert.match(res.message, /比熊犬 进入休息中/);
+    assert.equal(res.status.travel.state, 'idle');
+    const bichon = res.status.travel.pets.find(p => p.petId === 90031);
+    assert.equal(bichon.resting, true);
+    assert.ok(!net.calls.some(c => c.method === 'PlaceItem'), '手动领奖不自动出发');
+
+    const again = await travel.claimTravelReturnManually();
+    assert.equal(again.claimed, false);
+    assert.match(again.message, /没有待领取/);
+    assert.equal(net.calls.filter(c => c.method === 'ClaimSettle').length, 1);
+});
+
+test('真实抓包：自动巡检领奖后，比熊犬休息中不会被派出；指定比熊犬时不改派并等到休息结束', async () => {
+    captureSetup();
+    store.applyConfigSnapshot({ travelAuto: true, travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0 } }, { accountId: '7' });
+    let tick = await travel.runTravelTick(95e12, { force: true });
+    assert.equal(tick.claimedReturn, true);
+    assert.equal(tick.placed, true, logs.join('\n'));
+    const place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.notEqual(Number(place.pet_id), 90031, '休息中的比熊犬不会被自动派出');
+
+    captureSetup();
+    store.applyConfigSnapshot({ travelAuto: true, travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 90031 } }, { accountId: '7' });
+    tick = await travel.runTravelTick(96e12, { force: true });
+    assert.equal(tick.claimedReturn, true);
+    assert.equal(tick.placed, false);
+    assert.ok(!net.calls.some(c => c.method === 'PlaceItem'));
+    assert.ok(logs.some(m => m.includes('比熊犬') && m.includes('休息中')), logs.join('\n'));
+
+    const manual = await travel.departTravelManually({ foodId: 8010011, gearId: 0, petId: 90031 });
+    assert.equal(manual.departed, false);
+    assert.match(manual.message, /比熊犬 正在休息中/);
+});
+
+test('真实抓包：休息结束后比熊犬恢复空闲可派出', async () => {
+    captureSetup();
+    net.raw.GetTravelInfo = CAP_AFTER_CLAIM;
+    clock.sec = CAP_REST_END + 1;
+    const detail = await travel.getTravelActivityStatus();
+    const bichon = detail.travel.pets.find(p => p.petId === 90031);
+    assert.equal(bichon.resting, false);
+    assert.equal(bichon.available, true);
+    assert.equal(bichon.statusText, '空闲');
 });

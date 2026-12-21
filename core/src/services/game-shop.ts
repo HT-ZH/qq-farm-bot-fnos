@@ -20,6 +20,9 @@ const GOLD_CURRENCY_ID = 1001;
 const DIAMOND_CURRENCY_ID = 1004;
 const RARE_SEED_SHOP_ID = 8;
 const ROTATION_SHOP_ID = 7;
+const PET_SHOP_ID = 3;
+// 宠物商店出售的宠物（购买后得到同 ID 的宠物卡，需激活）
+const PET_CARD_IDS = new Set([90001, 90002, 90003, 90011, 90021, 90031]);
 const MAX_PURCHASE_COUNT = 9999;
 
 const FALLBACK_PROFILES: Record<number, Array<{ shop_id: number; shop_name: string; shop_type: number }>> = {
@@ -363,6 +366,16 @@ async function purchaseGameShopGoods(input: any): Promise<any> {
         }
 
         const reply = await require('./farm/api').buyGoods(goodsId, count, goods.price.count);
+        // 宠物商店买到的是宠物卡，需要激活后才算已获得（川蜀纪行宠物旅行只认已激活的宠物）。
+        // 购买成功后顺手激活；失败不影响购买结果，川蜀纪行读取状态时还会再尝试激活。
+        if (shopId === PET_SHOP_ID && PET_CARD_IDS.has(Number(goods.itemId))) {
+            try {
+                const { types } = require('../../utils/proto');
+                const { sendMsgAsync } = require('../../utils/network');
+                const body = types.ActivateDogRequest.encode(types.ActivateDogRequest.create({ dog_id: Number(goods.itemId) })).finish();
+                await sendMsgAsync('gamepb.dogpb.DogService', 'ActivateDog', body);
+            } catch { /* 已激活或激活失败都不影响购买结果 */ }
+        }
         const rewards = (reply?.get_items || []).map((item: any) => itemDto(item?.id, item?.count)).filter((item: any) => item.count > 0);
         const costs = (reply?.cost_items || []).map((item: any) => itemDto(item?.id, item?.count)).filter((item: any) => item.count > 0);
         let catalog = null;

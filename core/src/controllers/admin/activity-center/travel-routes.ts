@@ -20,6 +20,8 @@ export function mountTravelActivityRoutes({ app, ctx, withAccount, mountGet }: A
         goodsId: req.body?.goodsId,
         count: req.body?.count,
     })));
+    // 手动领取返程结算奖励（TravelService.ClaimSettle，空请求体；只领奖不出发）
+    app.post('/api/activity-center/chuanshu/claim-return', withAccount((accountId: string) => ctx.provider.claimTravelReturn(accountId)));
     // 清除红点：body { kind: 'map' | 'diary' | 'cards', id?, cardIds? }
     app.post('/api/activity-center/chuanshu/clear-red-dot', withAccount((accountId: string, req) => ctx.provider.clearTravelRedDot(accountId, {
         kind: req.body?.kind,

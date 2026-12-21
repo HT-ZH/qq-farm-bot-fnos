@@ -25,6 +25,8 @@ message TravelPetMood {
 message TravelPetStatus {
     int64 pet_id = 1;
     int64 status = 2; // 0 空闲，1 已放物品准备出发，2 旅行中，3 已返程待结算领奖
+    // 2026-12-21 领奖抓包：返程待领时比熊犬 status = 3；ClaimSettle 后变回 0。
+    // 「休息中」不是 statuses 的枚举值，而是同宠物 moods.value 为未来的秒级时间戳（领奖前后都保持）。
 }
 
 message TravelPets {
@@ -58,6 +60,7 @@ message TravelSettleRewardEntry {
 
 message TravelSettleReward {
     bytes field_3 = 3;
+    // field 5：同行好友标识（2026-12-21 抓包出现，属隐私字段，业务不使用，未定义）
     repeated TravelSettleRewardEntry rewards = 4;
     bytes field_6 = 6;
 }

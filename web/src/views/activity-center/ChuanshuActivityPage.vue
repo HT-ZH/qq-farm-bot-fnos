@@ -37,10 +37,13 @@ interface ChuanshuStatus {
     departedAt: number | null
     returnAt: number | null
     initialItemsClaimable: boolean
+    returnClaimPending?: boolean
+    pendingSettleRewards?: Array<TravelStack & { rewardType?: number }>
     placedFood: TravelStack | null
     placedGear: TravelStack | null
     bag: TravelStack[]
     pets?: TravelPet[]
+    pendingPetCards?: Array<{ petId: number, name: string }>
     travelId?: string
     invite?: TravelInviteState
     visitedCities?: TravelVisitedCity[]
@@ -148,6 +151,46 @@ async function buyGoods(goods: TravelShopGoods) {
 }
 
 const clearingRedDot = ref('')
+
+const claimingReturn = ref(false)
+const claimReturnMessage = ref('')
+const claimReturnOk = ref(false)
+const pendingSettleRewards = computed(() => status.value?.travel?.pendingSettleRewards || [])
+const returnClaimPending = computed(() => status.value?.travel?.state === 'returned')
+const pendingSettleText = computed(() => pendingSettleRewards.value.map(item => item.name + ' ×' + item.count).join('、'))
+
+async function claimReturnReward() {
+  const id = String(currentAccountId.value || '')
+  if (!id || claimingReturn.value)
+    return
+  claimingReturn.value = true
+  claimReturnMessage.value = ''
+  try {
+    const response = await api.post('/api/activity-center/chuanshu/claim-return', {}, { headers: { 'x-account-id': id }, skipErrorToast: true } as any)
+    if (!response.data?.ok)
+      throw new Error(response.data?.error || '领取失败')
+    const data = response.data.data || {}
+    claimReturnOk.value = !!data.claimed
+    claimReturnMessage.value = data.message || (data.claimed ? '已领取返程旅行奖励' : '领取失败')
+    if (data.claimed)
+      toast.success(claimReturnMessage.value)
+    else
+      toast.warning(claimReturnMessage.value)
+    if (data.status)
+      status.value = data.status
+    else
+      await load()
+    syncManualSelection()
+  }
+  catch (cause: any) {
+    claimReturnOk.value = false
+    claimReturnMessage.value = getApiErrorMessage(cause, '领取失败')
+    toast.error(claimReturnMessage.value)
+  }
+  finally {
+    claimingReturn.value = false
+  }
+}
 async function clearRedDot(kind: 'map' | 'diary' | 'cards', id?: number) {
   const accountId = String(currentAccountId.value || '')
   if (!accountId || clearingRedDot.value)
@@ -633,6 +676,9 @@ onMounted(() => void load())
                 存在尚未确认的宠物状态，这类宠物暂不会被派出。
               </p>
             </div>
+            <p v-if="status.travel?.pendingPetCards?.length" class="chuanshu-muted" data-testid="travel-pending-pet-cards">
+              背包里有尚未激活的宠物卡：{{ status.travel.pendingPetCards.map(card => card.name).join('、') }}，自动激活失败，请到宠物页手动激活后才能派出旅行。
+            </p>
 
             <div v-if="status.travel" class="chuanshu-depart" data-testid="travel-manual-depart">
               <div class="chuanshu-depart__title">
@@ -733,7 +779,7 @@ onMounted(() => void load())
                 </span>
               </div>
               <p class="chuanshu-muted">
-                宠物出发后 1 小时内可邀请好友同行；可以勾选好友手动邀请，也可以随机邀请；自动邀请会随机邀请最多 {{ inviteMaxCount }} 位。
+                宠物出发后 1 小时内可邀请好友同行；可以勾选好友手动邀请，也可以随机邀请；自动邀请会随机邀请最多 {{ inviteMaxCount }} 位。游戏每次请求只能邀请 1 位好友，邀请多位时会逐个发送。
                 <template v-if="inviteState && inviteState.canInvite && inviteState.windowRemainSec > 0">
                   当前剩余邀请窗口约 {{ formatRemain(inviteState.windowRemainSec) }}。
                 </template>
@@ -804,8 +850,32 @@ onMounted(() => void load())
                 注：目前支持发起同行邀请；接受他人同行邀请的协议尚未抓包，暂未开放自动接受。
               </p>
             </div>
+            <div v-if="returnClaimPending" class="chuanshu-claim-return" data-testid="travel-claim-return">
+              <div class="chuanshu-depart__title">
+                返程奖励待领取
+              </div>
+              <p class="chuanshu-muted">
+                {{ pendingSettleText ? '待领奖励：' + pendingSettleText : '宠物已返程，领取后旅行的宠物会进入休息。' }}
+              </p>
+              <BaseButton
+                variant="primary"
+                size="sm"
+                :loading="claimingReturn"
+                :disabled="claimingReturn"
+                data-testid="travel-claim-return-button"
+                @click="claimReturnReward"
+              >
+                领取返程奖励
+              </BaseButton>
+            </div>
+            <p v-if="claimReturnMessage" class="chuanshu-depart__msg" :class="claimReturnOk ? 'ok' : 'bad'" role="status">
+              {{ claimReturnMessage }}
+            </p>
             <p v-if="!status.returnClaimSupported" class="chuanshu-muted">
               返程后的旅行奖励领取协议尚未确认，目前需要在游戏里手动领取。
+            </p>
+            <p v-else-if="!returnClaimPending && status.travel" class="chuanshu-muted">
+              返程奖励由「川蜀纪行自动控制」自动领取；自动控制关闭时，返程后可在这里手动领取。
             </p>
           </section>
 

@@ -245,6 +245,7 @@ function createDataProvider(options: DataProviderOptions) {
         departTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'departTravel', payload),
         inviteTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'inviteTravel', payload),
         buyTravelGoods: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'buyTravelGoods', payload),
+        claimTravelReturn: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimTravelReturn'),
         clearTravelRedDot: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'clearTravelRedDot', payload),
         claimQingMeiDailySeed: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimQingMeiDailySeed'),
         startQingMeiBrew: (accountRef: string, ingredients: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'startQingMeiBrew', ingredients),
