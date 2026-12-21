@@ -11,7 +11,7 @@ import { useToastStore } from '@/stores/toast'
 import { useAccountStore } from '@/stores/account'
 
 interface TravelStack { itemId: number, name: string, count: number, kind?: 'food' | 'toy' | 'other' }
-interface TravelDepartConfig { autoDepart: boolean, foodId: number, gearId: number, petId?: number, autoInvite?: boolean, inviteMaxCount?: number }
+interface TravelDepartConfig { autoDepart: boolean, foodId: number, gearId: number, petId?: number, autoInvite?: boolean, inviteMaxCount?: number, autoBuyFood?: boolean, autoBuyFoodGoodsId?: number }
 interface TravelDogSkill { id: number, name: string, desc: string }
 interface TravelDogAbility { speed: number, skills: TravelDogSkill[], summary: string }
 interface TravelPet { petId: number, name: string, status: number | null, statusText: string, resting?: boolean, restEndAt?: number | null, restRemainSec?: number, available: boolean, canDepart?: boolean, unknownStatus: boolean, ability?: TravelDogAbility | null }
@@ -45,9 +45,144 @@ interface ChuanshuStatus {
     invite?: TravelInviteState
     visitedCities?: TravelVisitedCity[]
     history?: TravelHistoryRecord[]
+    explorerLevel?: TravelExplorerLevel | null
+    shop?: TravelShopGoods[]
+    map?: TravelMapInfo | null
+    cardBook?: TravelCardBook | null
+    diaries?: TravelDiary[]
+    diariesError?: string
   } | null
   travelError: string
   returnClaimSupported: boolean
+}
+
+// ===== 2026-12-21：探险等级、旅行商店、游历地图、旅游纪念、旅行日记 =====
+interface TravelShopGoods { goodsId: number, itemId: number, name: string, price: number, goldFood: boolean, currencyText: string, unlocked: boolean, unlockLevel: number, bagCount: number, canBuy: boolean }
+interface TravelExplorerLevel { level: number, exp: number, bonus: number, bonusKnown: boolean, bonusPercent: number, bonusText: string }
+interface TravelMapCityCard { cardId: number, name: string }
+interface TravelMapCity { cityId: number, name: string, desc: string, unlocked: boolean, unlockedAt: number | null, visitCount: number, isNew: boolean, cards: TravelMapCityCard[] }
+interface TravelMapInfo { cities: TravelMapCity[], total: number, unlockedCount: number, newCount: number, error?: string }
+interface TravelCardBookCard { cardId: number, name: string, count: number, isNew: boolean, obtainedAt: number | null, petId: number, petName: string, companionPetId: number, companionPetName: string }
+interface TravelCardBook { bookId: number, cards: TravelCardBookCard[], collected: number, totalCards: number | null, newCount: number, error?: string }
+interface TravelDiaryReward { type: number, kind: string, itemId: number, name: string, count: number }
+interface TravelDiary { id: number, time: number | null, dateText: string, weather: string, content: string, areaName: string, spotName: string, petId: number, petName: string, companionName: string, rewards: TravelDiaryReward[] }
+
+const explorerLevel = computed(() => status.value?.travel?.explorerLevel || null)
+const shopGoods = computed(() => status.value?.travel?.shop || [])
+const travelMap = computed(() => status.value?.travel?.map || null)
+const mapCities = computed(() => travelMap.value?.cities || [])
+const cardBook = computed(() => status.value?.travel?.cardBook || null)
+const diaries = computed(() => status.value?.travel?.diaries || [])
+const diariesError = computed(() => status.value?.travel?.diariesError || '')
+
+const GOLD_FOOD_CHOICES = [
+  { label: '已解锁的最高档金币食物', value: 0 },
+  { label: '宠物香肠（探险 1 级）', value: 30001 },
+  { label: '红薯干（探险 6 级）', value: 30005 },
+  { label: '大鸡腿（探险 11 级）', value: 30009 },
+  { label: '奶酪（探险 16 级）', value: 30013 },
+  { label: '肉干（探险 21 级）', value: 30017 },
+]
+const autoBuyFood = ref(true)
+const autoBuyFoodGoodsId = ref<number>(0)
+const autoBuyFoodOptions = computed(() => {
+  const shop = shopGoods.value
+  return GOLD_FOOD_CHOICES.map((choice) => {
+    if (choice.value === 0)
+      return choice
+    const goods = shop.find(item => item.goodsId === choice.value)
+    return goods ? { label: `${goods.name}（探险 ${goods.unlockLevel} 级${goods.unlocked ? '' : '，未解锁'}）`, value: choice.value } : choice
+  })
+})
+
+const shopCounts = ref<Record<number, number>>({})
+const buyingGoodsId = ref<number>(0)
+const shopMessage = ref('')
+const shopOk = ref(false)
+function shopCount(goodsId: number): number {
+  const n = Math.floor(Number(shopCounts.value[goodsId]) || 1)
+  return Math.max(1, Math.min(99, n))
+}
+function setShopCount(goodsId: number, value: unknown) {
+  shopCounts.value = { ...shopCounts.value, [goodsId]: Math.max(1, Math.min(99, Math.floor(Number(value) || 1))) }
+}
+function shopStateText(goods: TravelShopGoods): string {
+  if (!goods.goldFood)
+    return '非金币商品（需游戏内购买）'
+  if (!goods.unlocked)
+    return `探险 ${goods.unlockLevel} 级解锁`
+  return ''
+}
+
+async function buyGoods(goods: TravelShopGoods) {
+  const id = String(currentAccountId.value || '')
+  if (!id || buyingGoodsId.value || !goods.canBuy)
+    return
+  buyingGoodsId.value = goods.goodsId
+  shopMessage.value = ''
+  try {
+    const response = await api.post('/api/activity-center/chuanshu/buy-goods', { goodsId: goods.goodsId, count: shopCount(goods.goodsId) }, { headers: { 'x-account-id': id }, skipErrorToast: true } as any)
+    if (!response.data?.ok)
+      throw new Error(response.data?.error || '购买失败')
+    const data = response.data.data || {}
+    shopOk.value = !!data.bought
+    shopMessage.value = data.message || (data.bought ? '购买成功' : '购买失败')
+    if (data.bought)
+      toast.success(shopMessage.value)
+    else
+      toast.warning(shopMessage.value)
+    if (data.status)
+      status.value = data.status
+    else
+      await load()
+    syncManualSelection()
+  }
+  catch (cause: any) {
+    shopOk.value = false
+    shopMessage.value = getApiErrorMessage(cause, '购买失败')
+    toast.error(shopMessage.value)
+  }
+  finally {
+    buyingGoodsId.value = 0
+  }
+}
+
+const clearingRedDot = ref('')
+async function clearRedDot(kind: 'map' | 'diary' | 'cards', id?: number) {
+  const accountId = String(currentAccountId.value || '')
+  if (!accountId || clearingRedDot.value)
+    return
+  clearingRedDot.value = kind
+  try {
+    const response = await api.post('/api/activity-center/chuanshu/clear-red-dot', { kind, ...(id ? { id } : {}) }, { headers: { 'x-account-id': accountId }, skipErrorToast: true } as any)
+    if (!response.data?.ok)
+      throw new Error(response.data?.error || '清除失败')
+    const data = response.data.data || {}
+    if (data.cleared)
+      toast.success(data.message || '已清除')
+    else
+      toast.warning(data.message || '清除失败')
+    if (data.status)
+      status.value = data.status
+    else
+      await load()
+  }
+  catch (cause: any) {
+    toast.error(getApiErrorMessage(cause, '清除失败'))
+  }
+  finally {
+    clearingRedDot.value = ''
+  }
+}
+
+const fullDateFormatter = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+function diaryPlace(diary: TravelDiary): string {
+  if (diary.spotName && diary.areaName && diary.spotName !== diary.areaName)
+    return `${diary.areaName} → ${diary.spotName}`
+  return diary.spotName || diary.areaName || ''
+}
+function diaryRewardText(reward: TravelDiaryReward): string {
+  return reward.type === 5 ? `探险经验 +${reward.count}` : `${reward.name} ×${reward.count}`
 }
 
 const emit = defineEmits<{ back: [] }>()
@@ -147,7 +282,6 @@ const travelPets = computed(() => status.value?.travel?.pets || [])
 const availablePets = computed(() => travelPets.value.filter(pet => pet.available))
 const canDepart = computed(() => status.value?.travel?.state === 'idle' && !departing.value && (travelPets.value.length === 0 || availablePets.value.length > 0))
 
-const visitedCities = computed(() => status.value?.travel?.visitedCities || [])
 const travelHistory = computed(() => status.value?.travel?.history || [])
 const inviteState = computed(() => status.value?.travel?.invite || null)
 
@@ -204,6 +338,8 @@ function applyDepartConfig(cfg?: TravelDepartConfig) {
   autoInvite.value = !!cfg?.autoInvite
   inviteMaxCount.value = Number(cfg?.inviteMaxCount) > 0 ? Number(cfg?.inviteMaxCount) : 5
   randomInviteCount.value = inviteMaxCount.value
+  autoBuyFood.value = cfg ? cfg.autoBuyFood !== false : true
+  autoBuyFoodGoodsId.value = Number(cfg?.autoBuyFoodGoodsId) > 0 ? Number(cfg?.autoBuyFoodGoodsId) : 0
 }
 
 function syncManualSelection() {
@@ -270,7 +406,7 @@ async function saveDepartConfig() {
   savingDepart.value = true
   try {
     const response = await api.post('/api/settings/save', {
-      travelDepart: { autoDepart: !!autoDepart.value, foodId: Number(autoFoodId.value) || 0, gearId: Number(autoGearId.value), petId: Number(autoPetId.value) || 0, autoInvite: !!autoInvite.value, inviteMaxCount: Number(inviteMaxCount.value) || 5 },
+      travelDepart: { autoDepart: !!autoDepart.value, foodId: Number(autoFoodId.value) || 0, gearId: Number(autoGearId.value), petId: Number(autoPetId.value) || 0, autoInvite: !!autoInvite.value, inviteMaxCount: Number(inviteMaxCount.value) || 5, autoBuyFood: !!autoBuyFood.value, autoBuyFoodGoodsId: Number(autoBuyFoodGoodsId.value) || 0 },
     }, { headers: { 'x-account-id': id } })
     const saved = response.data?.data?.settings?.travelDepart || response.data?.data?.travelDepart
     if (saved)
@@ -408,6 +544,21 @@ onMounted(() => void load())
           </button>
         </div>
         <main v-if="status" class="activity-content gameplay-content chuanshu-page" data-testid="chuanshu-detail">
+          <section v-if="status.travel" class="chuanshu-card" data-testid="travel-explorer-level">
+            <div class="chuanshu-card__head">
+              <strong>探险等级</strong>
+              <span v-if="explorerLevel" class="chuanshu-badge">Lv.{{ explorerLevel.level }}</span>
+            </div>
+            <dl v-if="explorerLevel" class="chuanshu-grid chuanshu-grid--3">
+              <div><dt>探险等级</dt><dd>{{ explorerLevel.level }}</dd></div>
+              <div><dt>当前经验</dt><dd>{{ explorerLevel.exp }}</dd></div>
+              <div><dt>等级加成</dt><dd class="chuanshu-grid__small">{{ explorerLevel.bonusText }}</dd></div>
+            </dl>
+            <p v-else class="chuanshu-muted">
+              暂未读取到探险等级。
+            </p>
+          </section>
+
           <section class="chuanshu-card">
             <div class="chuanshu-card__head">
               <strong>自动控制</strong>
@@ -558,6 +709,16 @@ onMounted(() => void load())
               <p class="chuanshu-muted">
                 指定的食物或玩具用完时不会自动换成别的，会记录日志并等补充后再出发。
               </p>
+              <div class="chuanshu-depart__subswitch" data-testid="travel-auto-buy-food">
+                <span>没有可用食物时自动花金币购买 1 份金币食物</span>
+                <BaseSwitch v-model="autoBuyFood" label="" />
+              </div>
+              <div v-if="autoBuyFood" class="chuanshu-depart__row">
+                <BaseSelect v-model="autoBuyFoodGoodsId" label="自动购买的金币食物" :options="autoBuyFoodOptions" data-testid="travel-auto-buy-goods" />
+              </div>
+              <p class="chuanshu-muted">
+                只购买金币食物（每份 10000 金币），不会购买非金币商品；金币不足等购买失败时 10 分钟后再试。指定了非金币商店出售的食物且已用完时不会自动购买。
+              </p>
               <div class="chuanshu-depart__actions">
                 <BaseButton variant="secondary" size="sm" :loading="savingDepart" data-testid="travel-auto-save" @click="saveDepartConfig">
                   保存自动出发设置
@@ -648,18 +809,196 @@ onMounted(() => void load())
             </p>
           </section>
 
+
+          <section v-if="status.travel" class="chuanshu-card" data-testid="travel-shop">
+            <div class="chuanshu-card__head">
+              <strong>旅行商店</strong>
+              <span class="chuanshu-badge">{{ shopGoods.length }} 种</span>
+            </div>
+            <ul v-if="shopGoods.length" class="chuanshu-shop__list">
+              <li v-for="goods in shopGoods" :key="goods.goodsId" class="chuanshu-shop__item" :class="{ locked: !goods.unlocked, premium: !goods.goldFood }">
+                <div class="chuanshu-shop__info">
+                  <div class="chuanshu-shop__name">
+                    {{ goods.name }}
+                    <span v-if="!goods.unlocked" class="chuanshu-tag">未解锁</span>
+                    <span v-else-if="!goods.goldFood" class="chuanshu-tag premium">非金币</span>
+                  </div>
+                  <div class="chuanshu-shop__meta">
+                    {{ goods.currencyText }} · 背包 ×{{ goods.bagCount }}<template v-if="goods.unlockLevel > 0"> · 探险 {{ goods.unlockLevel }} 级</template>
+                  </div>
+                </div>
+                <div class="chuanshu-shop__buy">
+                  <template v-if="goods.canBuy">
+                    <input
+                      class="chuanshu-shop__count"
+                      type="number"
+                      min="1"
+                      max="99"
+                      :value="shopCount(goods.goodsId)"
+                      :disabled="!!buyingGoodsId"
+                      :aria-label="`购买数量：${goods.name}`"
+                      @input="setShopCount(goods.goodsId, ($event.target as HTMLInputElement).value)"
+                    >
+                    <BaseButton
+                      variant="primary"
+                      size="sm"
+                      :loading="buyingGoodsId === goods.goodsId"
+                      :disabled="!!buyingGoodsId"
+                      :data-testid="`travel-shop-buy-${goods.goodsId}`"
+                      @click="buyGoods(goods)"
+                    >
+                      购买
+                    </BaseButton>
+                  </template>
+                  <span v-else class="chuanshu-muted chuanshu-shop__state">{{ shopStateText(goods) }}</span>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="chuanshu-muted">
+              暂未读取到旅行商店商品。
+            </p>
+            <p v-if="shopMessage" class="chuanshu-depart__msg" :class="shopOk ? 'ok' : 'bad'" role="status">
+              {{ shopMessage }}
+            </p>
+            <p class="chuanshu-muted">
+              仅金币食物可在此购买；标价非金币的商品请在游戏内购买。
+            </p>
+          </section>
+
+          <section v-if="status.travel" class="chuanshu-card" data-testid="travel-map">
+            <div class="chuanshu-card__head">
+              <strong>游历地图</strong>
+              <span class="chuanshu-head-actions">
+                <span v-if="travelMap" class="chuanshu-badge">已解锁 {{ travelMap.unlockedCount }}/{{ travelMap.total }}</span>
+                <BaseButton
+                  v-if="travelMap && travelMap.newCount > 0"
+                  variant="secondary"
+                  size="sm"
+                  :loading="clearingRedDot === 'map'"
+                  data-testid="travel-map-clear"
+                  @click="clearRedDot('map', mapCities.find(city => city.isNew)?.cityId)"
+                >
+                  清除新标记
+                </BaseButton>
+              </span>
+            </div>
+            <p v-if="travelMap?.error" class="chuanshu-muted">
+              {{ travelMap.error }}
+            </p>
+            <ul v-if="mapCities.length" class="chuanshu-map__list">
+              <li v-for="city in mapCities" :key="city.cityId" class="chuanshu-map__item" :class="{ locked: !city.unlocked }">
+                <div class="chuanshu-map__top">
+                  <span class="chuanshu-map__name">
+                    {{ city.name }}
+                    <span v-if="city.isNew" class="chuanshu-tag new">新</span>
+                  </span>
+                  <span class="chuanshu-muted">
+                    <template v-if="city.unlocked">到访 {{ city.visitCount }} 次<template v-if="city.unlockedAt"> · {{ fullDateFormatter.format(city.unlockedAt) }}</template></template>
+                    <template v-else>未解锁</template>
+                  </span>
+                </div>
+                <div v-if="city.cards.length" class="chuanshu-cities__tags">
+                  <span v-for="card in city.cards" :key="card.cardId" class="chuanshu-city-tag">{{ card.name }}</span>
+                </div>
+              </li>
+            </ul>
+            <p v-else-if="!travelMap?.error" class="chuanshu-muted">
+              暂未读取到游历地图。
+            </p>
+          </section>
+
+          <section v-if="status.travel" class="chuanshu-card" data-testid="travel-cardbook">
+            <div class="chuanshu-card__head">
+              <strong>旅游纪念</strong>
+              <span class="chuanshu-head-actions">
+                <span v-if="cardBook" class="chuanshu-badge">已收集 {{ cardBook.collected }}<template v-if="cardBook.totalCards">/{{ cardBook.totalCards }}</template><template v-if="cardBook.newCount"> · 新 {{ cardBook.newCount }}</template></span>
+                <BaseButton
+                  v-if="cardBook && cardBook.newCount > 0"
+                  variant="secondary"
+                  size="sm"
+                  :loading="clearingRedDot === 'cards'"
+                  data-testid="travel-cardbook-clear"
+                  @click="clearRedDot('cards')"
+                >
+                  清除新卡标记
+                </BaseButton>
+              </span>
+            </div>
+            <p class="chuanshu-muted">
+              四川图册
+            </p>
+            <p v-if="cardBook?.error" class="chuanshu-muted">
+              {{ cardBook.error }}
+            </p>
+            <ul v-if="cardBook && cardBook.cards.length" class="chuanshu-cards__list">
+              <li v-for="card in cardBook.cards" :key="card.cardId" class="chuanshu-cards__item" :class="{ new: card.isNew }">
+                <div class="chuanshu-map__top">
+                  <span class="chuanshu-map__name">
+                    {{ card.name }}
+                    <span v-if="card.count > 1" class="chuanshu-muted">×{{ card.count }}</span>
+                    <span v-if="card.isNew" class="chuanshu-tag new">新</span>
+                  </span>
+                  <span v-if="card.obtainedAt" class="chuanshu-muted">{{ fullDateFormatter.format(card.obtainedAt) }}</span>
+                </div>
+                <div v-if="card.petName" class="chuanshu-muted">
+                  {{ card.petName }} 带回<template v-if="card.companionPetName"> · 同行 {{ card.companionPetName }}</template>
+                </div>
+              </li>
+            </ul>
+            <p v-else-if="!cardBook?.error" class="chuanshu-muted">
+              还没有收集到纪念卡。
+            </p>
+          </section>
+
+          <section v-if="status.travel" class="chuanshu-card" data-testid="travel-diaries">
+            <div class="chuanshu-card__head">
+              <strong>旅行日记</strong>
+              <span class="chuanshu-head-actions">
+                <span class="chuanshu-badge">{{ diaries.length }} 篇</span>
+                <BaseButton
+                  v-if="diaries.length"
+                  variant="secondary"
+                  size="sm"
+                  :loading="clearingRedDot === 'diary'"
+                  data-testid="travel-diaries-clear"
+                  @click="clearRedDot('diary', diaries[0]?.id)"
+                >
+                  标记已读
+                </BaseButton>
+              </span>
+            </div>
+            <p v-if="diariesError" class="chuanshu-muted">
+              {{ diariesError }}
+            </p>
+            <ul v-if="diaries.length" class="chuanshu-history__list">
+              <li v-for="diary in diaries" :key="diary.id" class="chuanshu-history__item">
+                <div class="chuanshu-history__top">
+                  <span class="chuanshu-history__pet">
+                    #{{ diary.id }} {{ diary.dateText || (diary.time ? fullDateFormatter.format(diary.time) : '') }}
+                    <span v-if="diary.weather" class="chuanshu-tag">{{ diary.weather }}</span>
+                  </span>
+                  <span class="chuanshu-muted">{{ diaryPlace(diary) }}</span>
+                </div>
+                <div class="chuanshu-history__meta">
+                  {{ diary.petName || '宠物' }}<template v-if="diary.companionName"> · 同行 {{ diary.companionName }}</template>
+                </div>
+                <p class="chuanshu-diary__content">
+                  {{ diary.content }}
+                </p>
+                <div v-if="diary.rewards.length" class="chuanshu-cities__tags">
+                  <span v-for="(reward, index) in diary.rewards" :key="`${diary.id}-${index}`" class="chuanshu-city-tag" :class="`reward-${reward.kind}`">{{ diaryRewardText(reward) }}</span>
+                </div>
+              </li>
+            </ul>
+            <p v-else-if="!diariesError" class="chuanshu-muted">
+              暂无旅行日记，宠物旅行归来后会写下日记。
+            </p>
+          </section>
+
           <section v-if="status.travel" class="chuanshu-card" data-testid="travel-history">
             <div class="chuanshu-card__head">
               <strong>旅游记录</strong>
               <span class="chuanshu-badge">{{ travelHistory.length }} 条</span>
-            </div>
-            <div v-if="visitedCities.length" class="chuanshu-cities" data-testid="travel-cities">
-              <div class="chuanshu-muted">已解锁景点</div>
-              <div class="chuanshu-cities__tags">
-                <span v-for="city in visitedCities" :key="city.cityId" class="chuanshu-city-tag" :title="city.desc">
-                  {{ city.name }}<template v-if="city.visitCount > 0"> ×{{ city.visitCount }}</template>
-                </span>
-              </div>
             </div>
             <ul v-if="travelHistory.length" class="chuanshu-history__list">
               <li v-for="rec in travelHistory" :key="rec.id" class="chuanshu-history__item">
@@ -1025,6 +1364,127 @@ onMounted(() => void load())
 
 @media (max-width: 520px) {
   .chuanshu-depart__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.chuanshu-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.chuanshu-grid dd.chuanshu-grid__small {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.chuanshu-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chuanshu-shop__list,
+.chuanshu-map__list,
+.chuanshu-cards__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chuanshu-shop__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #faf5ee;
+  font-size: 13px;
+}
+
+.chuanshu-shop__item.locked,
+.chuanshu-map__item.locked {
+  opacity: 0.7;
+}
+
+.chuanshu-shop__info {
+  min-width: 0;
+}
+
+.chuanshu-shop__name,
+.chuanshu-map__name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.chuanshu-shop__meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #6b5742;
+}
+
+.chuanshu-shop__buy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chuanshu-shop__state {
+  text-align: right;
+}
+
+.chuanshu-shop__count {
+  width: 52px;
+  padding: 4px 6px;
+  border: 1px solid #ead9c2;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.chuanshu-map__item,
+.chuanshu-cards__item {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #faf5ee;
+  font-size: 13px;
+}
+
+.chuanshu-cards__list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.chuanshu-map__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.chuanshu-tag.new {
+  background: #fde2dc;
+  color: #b4452f;
+}
+
+.chuanshu-tag.premium {
+  background: #ece6fb;
+  color: #5b45a0;
+}
+
+.chuanshu-diary__content {
+  margin: 4px 0 0 !important;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 520px) {
+  .chuanshu-cards__list {
     grid-template-columns: minmax(0, 1fr);
   }
 }

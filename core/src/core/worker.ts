@@ -1511,6 +1511,12 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'inviteTravel':
                     result = await require('../services/travel-activity').inviteTravelManually(args[0] || {});
                     break;
+                case 'buyTravelGoods':
+                    result = await require('../services/travel-activity').buyTravelGoodsManually(args[0] || {});
+                    break;
+                case 'clearTravelRedDot':
+                    result = await require('../services/travel-activity').clearTravelRedDot(args[0] || {});
+                    break;
                 case 'getCurrentQingMeiActivity':
                     result = await require('../services/activity-center').getCurrentQingMeiActivity();
                     break;
@@ -1597,6 +1603,15 @@ async function handleApiCall(msg: any): Promise<void> {
                     break;
                 case 'purchaseMysteryOffer':
                     result = await require('../services/commerce').purchaseMysteryOffer(args[0]);
+                    break;
+                case 'listGameShops':
+                    result = await require('../services/game-shop').listGameShops();
+                    break;
+                case 'getGameShop':
+                    result = await require('../services/game-shop').getGameShop(args[0]);
+                    break;
+                case 'purchaseGameShopGoods':
+                    result = await require('../services/game-shop').purchaseGameShopGoods(args[0]);
                     break;
                 case 'getSchedulers':
                     result = getSchedulerRegistrySnapshot();

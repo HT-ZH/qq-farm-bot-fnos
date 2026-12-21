@@ -110,6 +110,7 @@ mock('utils/network', {
             };
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'GetTravelInfo') {
+            if (net.raw && net.raw.GetTravelInfo) return { body: net.raw.GetTravelInfo };
             return { body: types.GetTravelInfoReply.encode({ info: net.info }).finish() };
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'ClaimInitialItem') {
@@ -138,10 +139,45 @@ mock('utils/network', {
             return { body: types.MarkRedDotReply.encode({}).finish() };
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'GetMap') {
+            if (net.raw && net.raw.GetMap) return { body: net.raw.GetMap };
             return { body: types.GetMapReply.encode({ cities: net.mapCities || [] }).finish() };
         }
+        if (service === 'gamepb.travelpb.TravelService' && method === 'GetDiaries') {
+            if (net.diariesError) throw new Error('mock diaries error');
+            if (net.raw && net.raw.GetDiaries) return { body: net.raw.GetDiaries };
+            return { body: types.GetDiariesReply.encode({}).finish() };
+        }
+        if (service === 'gamepb.cardbookpb.CardBookService' && method === 'GetCardBook') {
+            if (net.cardBookError) throw new Error('mock cardbook error');
+            if (net.raw && net.raw.GetCardBook) return { body: net.raw.GetCardBook };
+            return { body: types.GetCardBookReply.encode({}).finish() };
+        }
+        if (service === 'gamepb.cardbookpb.CardBookService' && method === 'ClearNewCards') {
+            const req = types.ClearNewCardsRequest.decode(body);
+            return { body: types.ClearNewCardsReply.encode({ card_ids: req.card_ids }).finish() };
+        }
+        if (service === 'gamepb.travelpb.TravelService' && method === 'BuyGoods') {
+            const req = types.TravelBuyGoodsRequest.decode(body);
+            const goodsId = Number(req.goods_id);
+            const count = Number(req.count);
+            (net.buyRequests = net.buyRequests || []).push({ goodsId, count });
+            if (net.buyError) throw new Error(net.buyError);
+            const itemId = ({ 30001: 8010011, 30005: 8010021, 30009: 8010031, 30013: 8010041, 30017: 8010051 })[goodsId];
+            const bag = [...(net.info.bag || [])];
+            const row = bag.find(b => Number(b.item_id) === itemId);
+            if (row) row.count = Number(row.count) + count; else bag.push({ item_id: itemId, count });
+            net.info = { ...net.info, bag };
+            return { body: types.TravelBuyGoodsReply.encode({ info: net.info, bought: { item_id: itemId, count }, cost: { item_id: 1001, count: 10000 * count } }).finish() };
+        }
         if (service === 'gamepb.travelpb.TravelService' && method === 'ListSentInvites') {
-            return { body: types.ListSentInvitesReply.encode({ entries: net.sentInvites || [] }).finish() };
+            // 与真实回包一致：条目 field 1 为好友资料 message（除非 net.rawSentInvitesBody 指定原始字节）
+            if (net.rawSentInvitesBody) return { body: net.rawSentInvitesBody };
+            const entries = (net.sentInvites || []).map(e => (e && e.friend) ? e : {
+                friend: { gid: e.gid, name: e.name || `好友${e.gid}` },
+                invited: e.invited || 0,
+                status: e.status ?? e.can_invite ?? 0,
+            });
+            return { body: types.ListSentInvitesReply.encode({ entries, field_2: 1, total: entries.length }).finish() };
         }
         if (service === 'gamepb.travelpb.TravelService' && method === 'SendInvite') {
             const req = types.SendInviteRequest.decode(body);
@@ -189,6 +225,7 @@ function reset() {
     net.listOpen = true;
     net.mapCities = [];
     net.sentInvites = [];
+    net.rawSentInvitesBody = null;
     net.info = travelInfo({ initial_items: { claimable: 1, items: [{ item_id: 8010011, count: 3 }, { item_id: 70110003, count: 3 }] } });
     clock.sec = 1797668000;
     status.statusData.level = 35;
@@ -358,17 +395,17 @@ test('川蜀纪行详情页只读状态：通行证档位与旅行状态，不�
     assert.equal(status.pass.claimableCount, 1);
     assert.equal(status.travel.state, 'idle');
     assert.equal(status.travel.initialItemsClaimable, true);
-    assert.deepEqual(net.calls.map(c => c.method).sort(), ['GetMap', 'GetTravelInfo', 'List']);
+    assert.deepEqual(net.calls.map(c => c.method).sort(), ['GetCardBook', 'GetDiaries', 'GetMap', 'GetTravelInfo', 'GetTravelLevelBonus', 'List']);
 });
 
 // ===== 宠物旅行：手动出发 / 自动出发开关 / 携带物品选择 =====
 
 test('travelDepart 配置规范化：默认自动出发、食物自动、玩具自动、关闭自动邀请；非法物品回退', () => {
-    assert.deepEqual(travel.normalizeTravelDepart(undefined), { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 });
-    assert.deepEqual(travel.normalizeTravelDepart({ autoDepart: false, foodId: 8010021, gearId: 0, petId: 0, autoInvite: true, inviteMaxCount: 99 }), { autoDepart: false, foodId: 8010021, gearId: 0, petId: 0, autoInvite: true, inviteMaxCount: 20 });
-    assert.deepEqual(travel.normalizeTravelDepart({ foodId: 70110003, gearId: 8010011 }), { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 });
+    assert.deepEqual(travel.normalizeTravelDepart(undefined), { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5, autoBuyFood: true, autoBuyFoodGoodsId: 0 });
+    assert.deepEqual(travel.normalizeTravelDepart({ autoDepart: false, foodId: 8010021, gearId: 0, petId: 0, autoInvite: true, inviteMaxCount: 99 }), { autoDepart: false, foodId: 8010021, gearId: 0, petId: 0, autoInvite: true, inviteMaxCount: 20, autoBuyFood: true, autoBuyFoodGoodsId: 0 });
+    assert.deepEqual(travel.normalizeTravelDepart({ foodId: 70110003, gearId: 8010011 }), { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5, autoBuyFood: true, autoBuyFoodGoodsId: 0 });
     store.applyConfigSnapshot({ travelDepart: { autoDepart: false, foodId: 8010031, gearId: 70110004, autoInvite: true, inviteMaxCount: 8 } }, { accountId: '7' });
-    assert.deepEqual(store.getConfigSnapshot('7').travelDepart, { autoDepart: false, foodId: 8010031, gearId: 70110004, petId: 0, autoInvite: true, inviteMaxCount: 8 });
+    assert.deepEqual(store.getConfigSnapshot('7').travelDepart, { autoDepart: false, foodId: 8010031, gearId: 70110004, petId: 0, autoInvite: true, inviteMaxCount: 8, autoBuyFood: true, autoBuyFoodGoodsId: 0 });
     store.applyConfigSnapshot({ travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 } }, { accountId: '7' });
 });
 
@@ -919,4 +956,461 @@ test('手动随机邀请：不传 gids 或 mode=random 时随机抽取最多 max
     // 候选 [10002,10003,10004]，随机源恒 0 洗牌后 [10003,10004,10002]
     assert.deepEqual(req.gids.map(Number), [10003, 10004]);
     assert.match(res.message, /随机/);
+});
+
+// ---- 同行邀请回包解码回归（2026-12-20 真实抓包结构，gid / 昵称均为虚构） ----
+function pbVarint(n) {
+    const out = [];
+    n = BigInt(n);
+    while (n > 127n) { out.push(Number(n & 127n) | 128); n >>= 7n; }
+    out.push(Number(n));
+    return Buffer.from(out);
+}
+function pbTag(field, wire) { return pbVarint((field << 3) | wire); }
+function pbLen(field, buf) { buf = Buffer.from(buf); return Buffer.concat([pbTag(field, 2), pbVarint(buf.length), buf]); }
+function pbInt(field, n) { return Buffer.concat([pbTag(field, 0), pbVarint(n)]); }
+function pbStr(field, s) { return pbLen(field, Buffer.from(s, 'utf8')); }
+/** 按真实 ListSentInvites 回包结构构造条目：1 = 好友资料 message，2 = 已邀请，3/4 = 时间戳，5 = 状态 */
+function realInviteEntry({ gid, name = '测试好友', invited = 0, status = 1, traveling = false, extraFriendFields = true }) {
+    const profile = [
+        pbInt(1, gid),
+        pbStr(2, 'oL61MvTESTOPENID0000000000ab'),
+        pbStr(3, name),
+        pbStr(4, 'https://example.invalid/avatar/' + '0'.repeat(120)),
+        pbInt(6, 12),
+        pbLen(8, Buffer.alloc(0)),
+        pbInt(10, 2),
+    ];
+    if (extraFriendFields) profile.push(pbInt(14, 104), pbInt(19, 1), pbInt(25, 1));
+    const entry = [pbLen(1, Buffer.concat(profile))];
+    if (invited) entry.push(pbInt(2, invited));
+    if (traveling) entry.push(pbInt(3, 1797761866), pbInt(4, 1797796426));
+    entry.push(pbInt(5, status));
+    return pbLen(1, Buffer.concat(entry));
+}
+function realSentInvitesBody(entries) {
+    return Buffer.concat([...entries.map(realInviteEntry), pbInt(2, 1), pbInt(3, entries.length)]);
+}
+
+test('ListSentInvites 真实回包：条目 field 1 为好友资料 message，能正确解出 gid / 已邀 / 可邀状态', async () => {
+    reset();
+    const body = realSentInvitesBody([
+        { gid: 1000000001, name: '甲', status: 1 },
+        { gid: 1000000002, name: '乙', status: 3, traveling: true },
+        { gid: 1000000003, name: '丙', status: 1, invited: 1 },
+        { gid: 1000000004, name: '丁', status: 5 },
+        { gid: 1000000005, name: '戊', status: 6 },
+        { gid: 1000000006, name: '己', status: 1, extraFriendFields: false },
+    ]);
+    // 旧定义（条目 field 1 写成 int64）解这份真实结构会报 invalid wire type 7 at offset 15
+    const reply = types.ListSentInvitesReply.decode(body);
+    assert.equal(reply.entries.length, 6);
+    assert.equal(Number(reply.entries[0].friend.gid), 1000000001);
+    assert.equal(reply.entries[0].friend.name, '甲');
+    assert.equal(Number(reply.total), 6);
+
+    net.rawSentInvitesBody = body;
+    const sent = await travel.listSentInvites();
+    assert.deepEqual(sent.invitableGids, [1000000001, 1000000006]);
+    assert.deepEqual(sent.invitedGids, [1000000003]);
+    assert.equal(sent.sentCount, 1);
+    assert.equal(sent.totalEntries, 6);
+});
+
+test('旧 proto 定义复现：把条目 field 1 当 int64 解码真实 ListSentInvites 回包会在 offset 15 报 invalid wire type 7', () => {
+    const protobuf = require('protobufjs');
+    const root = new protobuf.Root();
+    root.define('legacy').add(protobuf.Type.fromJSON('TravelSentInviteEntry', {
+        fields: { gid: { type: 'int64', id: 1 }, invited: { type: 'int64', id: 2 }, field_3: { type: 'int64', id: 3 }, field_4: { type: 'int64', id: 4 }, can_invite: { type: 'int64', id: 5 } },
+    })).add(protobuf.Type.fromJSON('ListSentInvitesReply', {
+        fields: { entries: { rule: 'repeated', type: 'TravelSentInviteEntry', id: 1 } },
+    }));
+    const Legacy = root.lookupType('legacy.ListSentInvitesReply');
+    const body = realSentInvitesBody([{ gid: 1000000001, name: '甲', status: 1 }]);
+    assert.throws(() => Legacy.decode(body), /invalid wire type 7 at offset 15/);
+});
+
+test('手动 / 自动同行邀请在真实结构的 ListSentInvites 回包下可以正常发出 SendInvite', async () => {
+    reset();
+    net.info = travelInfo({
+        busy: 2,
+        pets: { statuses: [{ pet_id: 90003, status: 2 }], departed_at: clock.sec - 600, return_at: clock.sec + 7200 },
+    });
+    net.rawSentInvitesBody = realSentInvitesBody([
+        { gid: 1000000001, status: 1 },
+        { gid: 1000000002, status: 3, traveling: true },
+        { gid: 1000000003, status: 1, invited: 1 },
+        { gid: 1000000006, status: 1 },
+        { gid: 1000000004, status: 5 },
+    ]);
+    let res = await travel.inviteTravelManually({ gids: [1000000006] });
+    assert.equal(res.invited, true, res.message);
+    let req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    assert.deepEqual(req.gids.map(Number), [1000000006]);
+
+    reset();
+    net.info = travelInfo({
+        busy: 2,
+        pets: { statuses: [{ pet_id: 90003, status: 2 }], departed_at: clock.sec - 600, return_at: clock.sec + 7200 },
+    });
+    net.rawSentInvitesBody = realSentInvitesBody([
+        { gid: 1000000001, status: 1 },
+        { gid: 1000000006, status: 1 },
+        { gid: 1000000004, status: 5 },
+    ]);
+    res = await travel.inviteTravelManually({ mode: 'random', maxCount: 5 });
+    assert.equal(res.invited, true, res.message);
+    req = types.SendInviteRequest.decode(net.calls.find(c => c.method === 'SendInvite').body);
+    assert.deepEqual(req.gids.map(Number).sort(), [1000000001, 1000000006]);
+
+    // 详情页候选列表同样能从真实结构回包中得到
+    const detail = await travel.getTravelActivityStatus();
+    assert.deepEqual(detail.travel.invite.candidates.map(x => x.gid).sort(), [1000000001, 1000000006]);
+});
+
+test('SendInvite 请求编码为 packed gid 列表，回包（field1 计数 / field2 30 / field3 travel_id）与空回包均可解码', async () => {
+    const reqBody = Buffer.from(types.SendInviteRequest.encode({ gids: [1000000003] }).finish());
+    assert.equal(reqBody.toString('hex'), '0a058394ebdc03'); // 与 2026-12-19 抓包请求体结构一致（gid 为虚构值）
+    const replyBody = Buffer.concat([pbInt(1, 1), pbInt(2, 30), pbStr(3, 'b373ff94-eed8-464e-b1f1-dc8dd5137ebb')]);
+    const reply = types.SendInviteReply.decode(replyBody);
+    assert.equal(Number(reply.field_1), 1);
+    assert.equal(Number(reply.field_2), 30);
+    assert.equal(reply.travel_id, 'b373ff94-eed8-464e-b1f1-dc8dd5137ebb');
+    // 回包附带未知字段、或回包为空时也不应抛错
+    const withUnknown = Buffer.concat([replyBody, pbInt(4, 7), pbStr(5, 'extra')]);
+    assert.equal(types.SendInviteReply.decode(withUnknown).travel_id, reply.travel_id);
+    assert.equal(types.SendInviteReply.decode(Buffer.alloc(0)).travel_id, '');
+    assert.deepEqual(types.ListReceivedInvitesReply.toObject(types.ListReceivedInvitesReply.decode(Buffer.alloc(0))), {});
+});
+
+// ===== 2026-12-21：旅行商店购买金币食物 / 探险等级 / 游历地图 / 旅游纪念 / 旅行日记 =====
+
+// 2026-12-21 真实抓包回包（原始字节）
+const REAL = {
+    travelInfo: Buffer.from('0a85060a05080210de0412580a0a08afbf0510e0d4a0d9060a060891bf0510000a060892bf0510000a0a0893bf0510afd79ed9060a06089bbf05100012060891bf05100012060892bf05100012060893bf0510001206089bbf051000120608afbf05100022040a0012003214120f08f6e0f40110c09ca0d906180120011a01033a0708b396b7211004424008b1ea0118904e2801309bf2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423f08b4ea0118142801309ef2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b5ea0118904e30a5f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08b8ea01181430a8f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b9ea0118904e30aff2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08bcea01181430b2f2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08bdea0118904e30b9f2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c0ea01181430bcf2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08c1ea0118904e30c3f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c4ea01181430c6f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330', 'hex'),
+    map: Buffer.from('0a1808f5e0f40110d6d199d90618032a09a3e167a2e167a1e1670a0f08f6e0f40110c09ca0d90618012001', 'hex'),
+    cardBook: Buffer.from('0a1808a1e16710011801209fa6a0d906280130afbf054093bf050a1208a2e167100120f4a49ed90628013093bf050a1208a3e167100120e7c59dd90628013093bf05', 'hex'),
+    diaries: Buffer.from('0ab202080310c09ca0d9061a93013c623ee68891e79c8b3c636f6c6f723d236666373431383ee38090e6b58be8af95e5908de380913c2f636f6c6f723ee79a84e69691e782b9e78b97e8bdbbe8bdbbe592ace79d80e4b880e6a0b9e88d89efbc8ce4bba5e4b8bae69c89e6bb8be591b3e38082e5b09de5b09de58fa6e4b880e5a4b4efbc8ce591b8efbc8ce4b99fe5b0b1e698afe6a0b9e88d89e380823c2f623e2206e68890e983bd3209e6af94e7868ae78aac3a0c080512080a0608cf0810ae023a0c080112080a0608cfe20110043a0e0802120a0a0608a1e167100110013a0d080612090a0708b396b721100140f5e0f40150afbf055a03e1dc2a621132303236e5b9b43132e69c883231e697a56a06e5b08fe99ba87209e983bde6b19fe5a0b08001f6e0f401920109e6b58be8af95e5908d0adb010802108f9f9ed9061a5b3c623ee982a3e5bca0e98791e884b8e4b880e997aae5b0b1e8bf87e58ebbe4ba86efbc8ce68891e69cace683b3e58fabe5ae83e59b9ee69da5efbc8ce5908ee5a4b4e982a3e5bca0e4b99fe68cbae6bc82e4baaee380823c2f623e2206e68890e983bd3209e69691e782b9e78b973a0c080512080a0608cf081088023a0d080112090a0708b396b72110013a0e0802120a0a0608a2e167100110013a0b080712070a0508ed07102840f5e0f4015093bf055a03e2dc2a621132303236e5b9b43132e69c883230e697a56a06e5b08fe99ba80ac501080110d6d199d9061a553c623ee5889ae588b0e697b6e68891e8a2abe9babbe5b086e5a3b0e59093e4ba86e4b880e8b7b3e38082e590ace4b985e4ba86efbc8ce7ab9fe69c89e782b9e5969ce6aca2e982a3e58aa8e99d99e380823c2f623e2206e68890e983bd3209e69691e782b9e78b973a0c080512080a0608cf0810f0013a0d080112090a0708b396b72110013a0e0802120a0a0608a3e1671001100140f5e0f4015093bf055a03e3dc2a621132303236e5b9b43132e69c883139e697a56a03e998b4', 'hex'),
+    buyGoods: Buffer.from('0a8b060a05080210de0412580a0a08afbf0510e0d4a0d9060a060891bf0510000a060892bf0510000a0a0893bf0510afd79ed9060a06089bbf05100012060891bf05100012060892bf05100012060893bf0510001206089bbf051000120608afbf05100022040a0012003211120f08f6e0f40110c09ca0d906180120013a07089bf2e80310013a0708b396b7211004424008b1ea0118904e2801309bf2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423f08b4ea0118142801309ef2e8033801420408041001608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b5ea0118904e30a5f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08b8ea01181430a8f2e8033801420408041006608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08b9ea0118904e30aff2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08bcea01181430b2f2e803380142040804100b608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08bdea0118904e30b9f2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c0ea01181430bcf2e8033801420408041010608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423e08c1ea0118904e30c3f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa712023330423d08c4ea01181430c6f2e8033801420408041015608092b8c398feffffff01688092b8c398feffffff0172120a0ce69c80e4bd8ee7ad89e7baa7120233301212089bf2e8031001188092b8c398feffffff011a0608e90710904e', 'hex'),
+    levelBonus: Buffer.from('0a0310f403', 'hex'),
+    clearNewCards: Buffer.from('0a03a1e167', 'hex'),
+};
+
+function realInfo() {
+    return types.GetTravelInfoReply.decode(REAL.travelInfo).info;
+}
+
+/** 商店：level 为探险等级；unlocked 为已解锁的商品 ID 列表 */
+function shopFor(level, unlockedIds) {
+    const rows = [
+        [30001, 10000, 8010011, 1], [30004, 20, 8010014, 1],
+        [30005, 10000, 8010021, 6], [30008, 20, 8010024, 6],
+        [30009, 10000, 8010031, 11], [30012, 20, 8010034, 11],
+        [30013, 10000, 8010041, 16], [30016, 20, 8010044, 16],
+        [30017, 10000, 8010051, 21], [30020, 20, 8010054, 21],
+    ];
+    return {
+        level,
+        shop: rows.map(([goods_id, price, item_id, lv]) => ({ goods_id, price, item_id, currency_type: 1, unlocked: unlockedIds.includes(goods_id) ? 1 : 0, unlock: { field_1: 4, unlock_lv: lv } })),
+    };
+}
+
+function noFoodInfo(level = 2, unlockedIds = [30001, 30004], extra = {}) {
+    const s = shopFor(level, unlockedIds);
+    return travelInfo({ unlock: { unlocked: s.level, exp: 10 }, bag: [{ item_id: 70110003, count: 2 }], shop: s.shop, ...extra });
+}
+
+function resetNew() {
+    reset();
+    net.raw = {};
+    net.buyError = null;
+    net.buyRequests = [];
+    net.cardBookError = false;
+    net.diariesError = false;
+    store.applyConfigSnapshot({ travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5, autoBuyFood: true, autoBuyFoodGoodsId: 0 } }, { accountId: '7' });
+}
+
+test('新增协议消息类型已注册：BuyGoods / GetDiaries / CardBookService', async () => {
+    await loadProto();
+    for (const name of ['TravelBuyGoodsRequest', 'TravelBuyGoodsReply', 'GetDiariesRequest', 'GetDiariesReply', 'GetCardBookRequest', 'GetCardBookReply', 'ClearNewCardsRequest', 'ClearNewCardsReply', 'GetDailyQuotaReply']) {
+        assert.ok(types[name], 'types.' + name + ' 未注册');
+    }
+});
+
+test('BuyGoods 请求编码与真实回包解码（info / bought / cost）', () => {
+    const reqBody = Buffer.from(types.TravelBuyGoodsRequest.encode({ goods_id: 30001, count: 1 }).finish());
+    assert.equal(reqBody.toString('hex'), '08b1ea011001'); // 抓包中的真实请求体：购买 30001 ×1
+    const reply = types.TravelBuyGoodsReply.decode(REAL.buyGoods);
+    assert.equal(Number(reply.bought.item_id), 8010011);
+    assert.equal(Number(reply.bought.count), 1);
+    assert.equal(Number(reply.cost.item_id), 1001);
+    assert.equal(Number(reply.cost.count), 10000);
+    const bag = (reply.info.bag || []).map(b => [Number(b.item_id), Number(b.count)]);
+    assert.deepEqual(bag, [[8010011, 1], [70110003, 4]]);
+    assert.equal(reply.info.shop.length, 10);
+});
+
+test('真实 GetTravelInfo 回包：商店 10 种商品解析，金币食物与标价 20 的非金币商品区分', () => {
+    const info = realInfo();
+    assert.equal(Number(info.unlock.unlocked), 2);
+    assert.equal(Number(info.unlock.exp), 606);
+    const shop = travel.shopGoodsDto(info);
+    assert.equal(shop.length, 10);
+    const sausage = shop.find(g => g.goodsId === 30001);
+    assert.equal(sausage.name, '宠物香肠');
+    assert.equal(sausage.price, 10000);
+    assert.equal(sausage.goldFood, true);
+    assert.equal(sausage.unlocked, true);
+    assert.equal(sausage.canBuy, true);
+    assert.equal(sausage.currencyText, '10000 金币');
+    const premium = shop.find(g => g.goodsId === 30004);
+    assert.equal(premium.goldFood, false);
+    assert.equal(premium.canBuy, false);
+    assert.match(premium.currencyText, /非金币商品/);
+    const dried = shop.find(g => g.goodsId === 30005);
+    assert.equal(dried.unlocked, false);
+    assert.equal(dried.unlockLevel, 6);
+    assert.deepEqual(shop.filter(g => g.goldFood).map(g => g.goodsId), [30001, 30005, 30009, 30013, 30017]);
+});
+
+test('自动购买选品：默认已解锁最高档；可指定香肠；指定商品未解锁退回最高档；绝不选标价 20 商品', () => {
+    const low = noFoodInfo(2, [30001, 30004]);
+    assert.equal(travel.chooseAutoBuyGoods(low, { foodId: 0, autoBuyFoodGoodsId: 0 }).goodsId, 30001);
+    const high = noFoodInfo(12, [30001, 30004, 30005, 30008, 30009, 30012]);
+    assert.equal(travel.chooseAutoBuyGoods(high, { foodId: 0, autoBuyFoodGoodsId: 0 }).goodsId, 30009);
+    assert.equal(travel.chooseAutoBuyGoods(high, { foodId: 0, autoBuyFoodGoodsId: 30001 }).goodsId, 30001);
+    assert.equal(travel.chooseAutoBuyGoods(high, { foodId: 0, autoBuyFoodGoodsId: 30005 }).goodsId, 30005);
+    assert.equal(travel.chooseAutoBuyGoods(low, { foodId: 0, autoBuyFoodGoodsId: 30017 }).goodsId, 30001);
+    // 自动出发指定了红薯干且已用完：买红薯干对应商品
+    assert.equal(travel.chooseAutoBuyGoods(high, { foodId: 8010021, autoBuyFoodGoodsId: 0 }).goodsId, 30005);
+    // 即使配置里写了非金币商品 ID，也不会选中
+    assert.equal(travel.chooseAutoBuyGoods(high, { foodId: 0, autoBuyFoodGoodsId: 30004 }).goodsId, 30009);
+    // 金币白名单商品价格异常（标价 20）时不视为金币食物
+    const weird = noFoodInfo(2, [30001]);
+    weird.shop = weird.shop.map(g => g.goods_id === 30001 ? { ...g, price: 20 } : g);
+    assert.equal(travel.chooseAutoBuyGoods(weird, { foodId: 0, autoBuyFoodGoodsId: 0 }), null);
+    // 没有任何已解锁金币食物
+    assert.equal(travel.chooseAutoBuyGoods(noFoodInfo(0, []), { foodId: 0, autoBuyFoodGoodsId: 0 }), null);
+});
+
+test('travelDepart 新增 autoBuyFood / autoBuyFoodGoodsId：默认开启、最高档；非法商品回退', () => {
+    const d = travel.normalizeTravelDepart(undefined);
+    assert.equal(d.autoBuyFood, true);
+    assert.equal(d.autoBuyFoodGoodsId, 0);
+    assert.equal(travel.normalizeTravelDepart({ autoBuyFood: false, autoBuyFoodGoodsId: 30005 }).autoBuyFood, false);
+    assert.equal(travel.normalizeTravelDepart({ autoBuyFoodGoodsId: 30005 }).autoBuyFoodGoodsId, 30005);
+    assert.equal(travel.normalizeTravelDepart({ autoBuyFoodGoodsId: 30004 }).autoBuyFoodGoodsId, 0);
+    assert.equal(travel.normalizeTravelDepart({ autoBuyFoodGoodsId: 123 }).autoBuyFoodGoodsId, 0);
+    store.applyConfigSnapshot({ travelDepart: { autoBuyFood: false, autoBuyFoodGoodsId: 30001 } }, { accountId: '7' });
+    let saved = store.getConfigSnapshot('7').travelDepart;
+    assert.equal(saved.autoBuyFood, false);
+    assert.equal(saved.autoBuyFoodGoodsId, 30001);
+    // 局部保存不影响已保存的购粮设置
+    store.applyConfigSnapshot({ travelDepart: { petId: 90001 } }, { accountId: '7' });
+    saved = store.getConfigSnapshot('7').travelDepart;
+    assert.equal(saved.autoBuyFood, false);
+    assert.equal(saved.autoBuyFoodGoodsId, 30001);
+    store.applyConfigSnapshot({ travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoBuyFood: true, autoBuyFoodGoodsId: 0 } }, { accountId: '7' });
+});
+
+test('自动出发：背包无食物时自动购买已解锁最高档金币食物，然后放置出发', async () => {
+    resetNew();
+    net.info = noFoodInfo(12, [30001, 30004, 30005, 30008, 30009, 30012]);
+    const result = await travel.runTravelTick(31e12, { force: true });
+    assert.equal(result.placed, true, logs.join('\n'));
+    assert.deepEqual(net.buyRequests, [{ goodsId: 30009, count: 1 }]);
+    const place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.equal(Number(place.food.item_id), 8010031);
+    assert.ok(logs.some(m => m.includes('已自动花 10000 金币购买 1 个大鸡腿')), logs.join('\n'));
+});
+
+test('自动出发：指定购买香肠时买香肠；自动购买关闭时不买', async () => {
+    resetNew();
+    store.applyConfigSnapshot({ travelDepart: { autoBuyFoodGoodsId: 30001 } }, { accountId: '7' });
+    net.info = noFoodInfo(12, [30001, 30005, 30009]);
+    let result = await travel.runTravelTick(32e12, { force: true });
+    assert.equal(result.placed, true, logs.join('\n'));
+    assert.deepEqual(net.buyRequests, [{ goodsId: 30001, count: 1 }]);
+    assert.ok(logs.some(m => m.includes('已自动花 10000 金币购买 1 个宠物香肠')), logs.join('\n'));
+
+    resetNew();
+    store.applyConfigSnapshot({ travelDepart: { autoBuyFood: false } }, { accountId: '7' });
+    net.info = noFoodInfo();
+    result = await travel.runTravelTick(33e12, { force: true });
+    assert.equal(result.placed, false);
+    assert.equal(net.buyRequests.length, 0);
+    assert.ok(logs.some(m => m.includes('没有可用食物')), logs.join('\n'));
+});
+
+test('自动出发：指定的非金币食物（回锅肉）用完时不自动购买；指定金币食物用完时买对应商品', async () => {
+    resetNew();
+    store.applyConfigSnapshot({ travelDepart: { foodId: 8010054 } }, { accountId: '7' });
+    net.info = noFoodInfo(22, [30001, 30005, 30009, 30013, 30017]);
+    let result = await travel.runTravelTick(34e12, { force: true });
+    assert.equal(result.placed, false);
+    assert.equal(net.buyRequests.length, 0);
+
+    resetNew();
+    store.applyConfigSnapshot({ travelDepart: { foodId: 8010021, autoBuyFoodGoodsId: 30001 } }, { accountId: '7' });
+    net.info = noFoodInfo(12, [30001, 30005, 30009]);
+    result = await travel.runTravelTick(35e12, { force: true });
+    assert.equal(result.placed, true, logs.join('\n'));
+    assert.deepEqual(net.buyRequests, [{ goodsId: 30005, count: 1 }]);
+    store.applyConfigSnapshot({ travelDepart: { foodId: 0 } }, { accountId: '7' });
+});
+
+test('自动购买失败（金币不足）进入 10 分钟冷却，冷却内不重复请求', async () => {
+    resetNew();
+    net.info = noFoodInfo();
+    net.buyError = '金币不足';
+    let result = await travel.runTravelTick(36e12, { force: true });
+    assert.equal(result.placed, false);
+    assert.equal(net.buyRequests.length, 1);
+    assert.ok(logs.some(m => m.includes('自动购买金币食物') && m.includes('金币不足')), logs.join('\n'));
+    result = await travel.runTravelTick(36e12 + 5 * 60 * 1000, { force: true });
+    assert.equal(net.buyRequests.length, 1);
+    net.buyError = null;
+    result = await travel.runTravelTick(36e12 + 11 * 60 * 1000, { force: true });
+    assert.equal(net.buyRequests.length, 2);
+    assert.equal(result.placed, true, logs.join('\n'));
+});
+
+test('没有可出发宠物时不购买食物', async () => {
+    resetNew();
+    net.info = noFoodInfo(2, [30001], { pets: { statuses: [{ pet_id: 90003, status: 2 }] } });
+    await travel.runTravelTick(37e12, { force: true });
+    assert.equal(net.buyRequests.length, 0);
+});
+
+test('手动购买：只允许已解锁金币商品、数量 1–99；拒绝非金币 / 未解锁 / 非法数量', async () => {
+    resetNew();
+    net.info = noFoodInfo(7, [30001, 30004, 30005]);
+    let res = await travel.buyTravelGoodsManually({ goodsId: 30004, count: 1 });
+    assert.equal(res.bought, false);
+    assert.match(res.message, /非金币|金币食物/);
+    res = await travel.buyTravelGoodsManually({ goodsId: 30009, count: 1 });
+    assert.equal(res.bought, false);
+    assert.match(res.message, /探险等级 11/);
+    for (const count of [0, 100, -1, 1.5e-1 * 0 + 'abc']) {
+        res = await travel.buyTravelGoodsManually({ goodsId: 30001, count });
+        assert.equal(res.bought, false, String(count));
+    }
+    assert.equal(net.buyRequests.length, 0);
+
+    res = await travel.buyTravelGoodsManually({ goodsId: 30005, count: 3 });
+    assert.equal(res.bought, true, res.message);
+    assert.deepEqual(net.buyRequests, [{ goodsId: 30005, count: 3 }]);
+    assert.equal(res.cost, 30000);
+    assert.ok(res.status && Array.isArray(res.status.travel.shop));
+});
+
+test('GetTravelLevelBonus 解析：真实回包 500 = +5% 游历基础经验', async () => {
+    const reply = types.GetTravelLevelBonusReply.decode(REAL.levelBonus);
+    assert.equal(Number(reply.bonus.bonus), 500);
+    resetNew();
+    net.raw.GetTravelInfo = REAL.travelInfo;
+    const status = await travel.getTravelActivityStatus();
+    assert.equal(status.travel.explorerLevel.level, 2);
+    assert.equal(status.travel.explorerLevel.exp, 606);
+    assert.equal(status.travel.explorerLevel.bonus, 500);
+    assert.equal(status.travel.explorerLevel.bonusText, '+5% 游历基础经验');
+});
+
+test('TravelMapCity field 4/5 解析：新解锁标记与已收集纪念卡；详情返回完整 11 座城市', async () => {
+    const reply = types.GetMapReply.decode(REAL.map);
+    assert.equal(reply.cities.length, 2);
+    assert.deepEqual(reply.cities[0].card_ids.map(Number), [1700003, 1700002, 1700001]);
+    assert.equal(Number(reply.cities[0].is_new), 0);
+    assert.equal(Number(reply.cities[1].is_new), 1);
+    resetNew();
+    net.raw.GetMap = REAL.map;
+    const map = await travel.getTravelMapDetailed();
+    assert.equal(map.total, 11);
+    assert.equal(map.unlockedCount, 2);
+    assert.equal(map.newCount, 1);
+    const chengdu = map.cities.find(c => c.cityId === 4010101);
+    assert.equal(chengdu.name, '成都');
+    assert.equal(chengdu.visitCount, 3);
+    assert.deepEqual(chengdu.cards.map(c => c.name), ['火锅', '变脸', '茶馆']);
+    const djy = map.cities.find(c => c.cityId === 4010102);
+    assert.equal(djy.isNew, true);
+    assert.equal(map.cities.find(c => c.cityId === 4010501).unlocked, false);
+});
+
+test('GetCardBook / ClearNewCards 真实回包解码；详情返回旅游纪念', async () => {
+    const book = types.GetCardBookReply.decode(REAL.cardBook);
+    assert.equal(book.cards.length, 3);
+    assert.equal(Number(book.cards[0].card_id), 1700001);
+    assert.equal(Number(book.cards[0].is_new), 1);
+    assert.equal(Number(book.cards[0].companion_pet_id), 90003);
+    assert.deepEqual(types.ClearNewCardsReply.decode(REAL.clearNewCards).card_ids.map(Number), [1700001]);
+    assert.equal(Buffer.from(types.ClearNewCardsRequest.encode({ card_ids: [1700001] }).finish()).toString('hex'), '0a03a1e167');
+    resetNew();
+    net.raw.GetCardBook = REAL.cardBook;
+    const status = await travel.getTravelActivityStatus();
+    const cb = status.travel.cardBook;
+    assert.equal(cb.collected, 3);
+    assert.equal(cb.newCount, 1);
+    assert.equal(cb.totalCards, 20);
+    assert.deepEqual(cb.cards.map(c => c.name), ['茶馆', '变脸', '火锅']);
+    assert.equal(cb.cards[0].isNew, true);
+    assert.ok(cb.cards[0].petName);
+    assert.ok(cb.cards[0].companionPetName);
+
+    const cleared = await travel.clearTravelRedDot({ kind: 'cards' });
+    assert.equal(cleared.cleared, true, cleared.message);
+    const req = net.calls.find(c => c.method === 'ClearNewCards');
+    assert.deepEqual(types.ClearNewCardsRequest.decode(req.body).card_ids.map(Number), [1700001]);
+});
+
+test('GetDiaries 真实回包解码与富文本去标签；详情日记按新到旧', async () => {
+    const reply = types.GetDiariesReply.decode(REAL.diaries);
+    assert.equal(reply.diaries.length, 3);
+    assert.equal(Buffer.from(types.GetDiariesRequest.encode({ page: 0 }).finish()).toString('hex'), '0800');
+    assert.equal(travel.stripRichText('<b>我看<color=#ff7418>【测试名】</color>的斑点狗</b>'), '我看【测试名】的斑点狗');
+    assert.equal(travel.stripRichText('<size=20><i>a</i></size>'), 'a');
+    resetNew();
+    net.raw.GetDiaries = REAL.diaries;
+    const status = await travel.getTravelActivityStatus();
+    const list = status.travel.diaries;
+    assert.deepEqual(list.map(d => d.id), [3, 2, 1]);
+    const d3 = list[0];
+    assert.equal(d3.content, '我看【测试名】的斑点狗轻轻咬着一根草，以为有滋味。尝尝另一头，呸，也就是根草。');
+    assert.equal(d3.dateText, '2026年12月21日');
+    assert.equal(d3.weather, '小雨');
+    assert.equal(d3.areaName, '成都');
+    assert.equal(d3.spotName, '都江堰');
+    assert.equal(d3.petName, '比熊犬');
+    assert.equal(d3.companionName, '测试名');
+    assert.deepEqual(d3.rewards.map(r => [r.type, r.name, r.count]), [[5, '探险经验', 302], [1, '珙桐种子', 4], [2, '茶馆', 1], [6, '小铜锅', 1]]);
+    assert.deepEqual(list[1].rewards.map(r => r.type), [5, 1, 2, 7]);
+    assert.equal(list[1].rewards[3].name, '金豆豆');
+
+    const cleared = await travel.clearTravelRedDot({ kind: 'diary' });
+    assert.equal(cleared.cleared, true);
+    const mark = types.MarkRedDotRequest.decode(net.calls.find(c => c.method === 'MarkRedDot').body);
+    assert.equal(Number(mark.target.type), 3);
+    assert.equal(Number(mark.target.id), 3);
+});
+
+test('清除地图红点：MarkRedDot {type:2, cityId}', async () => {
+    resetNew();
+    const res = await travel.clearTravelRedDot({ kind: 'map', id: 4010102 });
+    assert.equal(res.cleared, true);
+    const call = net.calls.find(c => c.method === 'MarkRedDot');
+    assert.equal(call.body.toString('hex'), '0a07080210f6e0f401');
+    const bad = await travel.clearTravelRedDot({ kind: 'unknown' });
+    assert.equal(bad.cleared, false);
+});
+
+test('详情附加数据失败时降级为空，不影响主页面', async () => {
+    resetNew();
+    net.cardBookError = true;
+    net.diariesError = true;
+    const status = await travel.getTravelActivityStatus();
+    assert.equal(status.travel.state, 'idle');
+    assert.deepEqual(status.travel.cardBook.cards, []);
+    assert.match(status.travel.cardBook.error, /旅游纪念/);
+    assert.deepEqual(status.travel.diaries, []);
+    assert.match(status.travel.diariesError, /旅行日记/);
 });

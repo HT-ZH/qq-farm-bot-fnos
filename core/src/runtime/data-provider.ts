@@ -244,6 +244,8 @@ function createDataProvider(options: DataProviderOptions) {
         getTravelActivityStatus: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getTravelActivityStatus'),
         departTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'departTravel', payload),
         inviteTravel: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'inviteTravel', payload),
+        buyTravelGoods: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'buyTravelGoods', payload),
+        clearTravelRedDot: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'clearTravelRedDot', payload),
         claimQingMeiDailySeed: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimQingMeiDailySeed'),
         startQingMeiBrew: (accountRef: string, ingredients: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'startQingMeiBrew', ingredients),
         continueQingMeiBrew: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'continueQingMeiBrew'),
@@ -295,6 +297,9 @@ function createDataProvider(options: DataProviderOptions) {
             callWorkerApi(resolveAccountRefId(accountRef), 'purchaseMallProduct', goodsId, count, slotType, expectedPrice)
         ),
         getMysteryShop: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getMysteryShop'),
+        listGameShops: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'listGameShops'),
+        getGameShop: (accountRef: string, shopId: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'getGameShop', shopId),
+        purchaseGameShopGoods: (accountRef: string, input: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'purchaseGameShopGoods', input),
         purchaseMysteryOffer: (accountRef: string, npcId: unknown) => (
             callWorkerApi(resolveAccountRefId(accountRef), 'purchaseMysteryOffer', npcId)
         ),

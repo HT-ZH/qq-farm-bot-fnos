@@ -52,6 +52,7 @@ async function loadProto(): Promise<void> {
         getResourcePath('proto', 'careerpb.proto'),
         getResourcePath('proto', 'dogpb.proto'),
         getResourcePath('proto', 'travelpb.proto'),
+        getResourcePath('proto', 'cardbookpb.proto'), // 2026-12-21 旅游纪念（四川图册）
         getResourcePath('proto', 'skinpb.proto'),
         getResourcePath('proto', 'avatarframepb.proto'),
         getResourcePath('proto', 'bulletinboardpb.proto'),
@@ -361,9 +362,22 @@ async function loadProto(): Promise<void> {
         'ListSentInvitesRequest', 'ListSentInvitesReply',
         'ListReceivedInvitesRequest', 'ListReceivedInvitesReply',
         'SendInviteRequest', 'SendInviteReply',
+        // 注意：BuyGoodsRequest/Reply 与 gamepb.shoppb 同名，必须以 Travel 前缀注册，避免覆盖商店购买协议
+        'GetDiariesRequest', 'GetDiariesReply',
     ]) {
         types[name] = root.lookupType(`gamepb.travelpb.${name}`);
     }
+    for (const name of [
+        'GetCardBookRequest', 'GetCardBookReply',
+        'ClearNewCardsRequest', 'ClearNewCardsReply',
+        'GetCardInboxRequest', 'GetCardInboxReply',
+        'GetDailyQuotaRequest', 'GetDailyQuotaReply',
+        'GetCardBookRedDotRequest', 'GetCardBookRedDotReply',
+    ]) {
+        types[name] = root.lookupType(`gamepb.cardbookpb.${name}`);
+    }
+    types.TravelBuyGoodsRequest = root.lookupType('gamepb.travelpb.BuyGoodsRequest');
+    types.TravelBuyGoodsReply = root.lookupType('gamepb.travelpb.BuyGoodsReply');
     types.ActivateDogRequest = root.lookupType('gamepb.dogpb.ActivateDogRequest');
     types.ActivateDogReply = root.lookupType('gamepb.dogpb.ActivateDogReply');
     types.DeployDogRequest = root.lookupType('gamepb.dogpb.DeployDogRequest');

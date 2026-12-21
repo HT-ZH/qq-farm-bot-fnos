@@ -15,4 +15,15 @@ export function mountTravelActivityRoutes({ app, ctx, withAccount, mountGet }: A
         mode: req.body?.mode,
         ...(Array.isArray(req.body?.gids) ? { gids: req.body.gids } : {}),
     })));
+    // 旅行商店手动购买金币食物：body { goodsId, count }（只允许已解锁的金币商品，count 1–99）
+    app.post('/api/activity-center/chuanshu/buy-goods', withAccount((accountId: string, req) => ctx.provider.buyTravelGoods(accountId, {
+        goodsId: req.body?.goodsId,
+        count: req.body?.count,
+    })));
+    // 清除红点：body { kind: 'map' | 'diary' | 'cards', id?, cardIds? }
+    app.post('/api/activity-center/chuanshu/clear-red-dot', withAccount((accountId: string, req) => ctx.provider.clearTravelRedDot(accountId, {
+        kind: req.body?.kind,
+        id: req.body?.id ?? req.body?.cityId ?? req.body?.diaryId,
+        ...(Array.isArray(req.body?.cardIds) ? { cardIds: req.body.cardIds } : {}),
+    })));
 }

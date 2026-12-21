@@ -46,7 +46,8 @@ const rt: {
     departFailUntil: number;
     inviteFailUntil: number;
     lastInvitedDepartedAt: number;
-} = { nextAt: 0, travelNextAt: 0, lastLog: '', activityOpen: null, departFailUntil: 0, inviteFailUntil: 0, lastInvitedDepartedAt: 0 };
+    buyFoodFailUntil: number;
+} = { nextAt: 0, travelNextAt: 0, lastLog: '', activityOpen: null, departFailUntil: 0, inviteFailUntil: 0, lastInvitedDepartedAt: 0, buyFoodFailUntil: 0 };
 const INVITE_WINDOW_SEC = 60 * 60; // TravelBase.invite_minutes = 60
 const INVITE_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_INVITE_COUNT_LIMIT = 20;
@@ -57,7 +58,11 @@ const MAX_INVITE_COUNT_LIMIT = 20;
  * - foodId：自动出发携带的食物；0 = 自动（背包里第一个旅行食物）。
  * - gearId：自动出发携带的玩具；-1 = 自动（背包里第一个玩具，没有就不带），0 = 不带玩具，>0 = 指定玩具。
  */
-const DEFAULT_TRAVEL_DEPART = { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5 };
+/**
+ * - autoBuyFood：自动出发时背包没有可用食物，是否自动花金币购买 1 份金币食物（只买金币食物，默认 true）。
+ * - autoBuyFoodGoodsId：自动购买的金币食物商品；0 = 已解锁最高档（默认），或指定 30001/30005/30009/30013/30017。
+ */
+const DEFAULT_TRAVEL_DEPART = { autoDepart: true, foodId: 0, gearId: -1, petId: 0, autoInvite: false, inviteMaxCount: 5, autoBuyFood: true, autoBuyFoodGoodsId: 0 };
 const DEPART_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 
 function num(value: any): number {
@@ -323,7 +328,7 @@ function toItemId(value: unknown, fallback: number): number {
     return Number.isFinite(n) ? n : fallback;
 }
 
-function normalizeTravelDepart(input: any, fallback: any = DEFAULT_TRAVEL_DEPART): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number } {
+function normalizeTravelDepart(input: any, fallback: any = DEFAULT_TRAVEL_DEPART): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number; autoBuyFood: boolean; autoBuyFoodGoodsId: number } {
     const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_TRAVEL_DEPART;
     const src = input && typeof input === 'object' ? input : {};
     const foodId = toItemId(src.foodId, toItemId(base.foodId, 0));
@@ -338,10 +343,25 @@ function normalizeTravelDepart(input: any, fallback: any = DEFAULT_TRAVEL_DEPART
         gearId: gearId > 0 ? (isTravelToy(gearId) ? gearId : -1) : (gearId === 0 ? 0 : -1),
         autoInvite: src.autoInvite === undefined || src.autoInvite === null ? !!base.autoInvite : !!src.autoInvite,
         inviteMaxCount,
+        autoBuyFood: src.autoBuyFood === undefined || src.autoBuyFood === null ? base.autoBuyFood !== false : !!src.autoBuyFood,
+        autoBuyFoodGoodsId: normalizeAutoBuyGoodsId(src.autoBuyFoodGoodsId, base.autoBuyFoodGoodsId),
     };
 }
 
-function readDepartConfig(): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number } {
+function normalizeAutoBuyGoodsId(value: unknown, fallback: unknown): number {
+    const pick = (v: unknown) => {
+        if (v === undefined || v === null || v === '') return null;
+        const n = Math.floor(Number(v));
+        if (!Number.isFinite(n)) return null;
+        return n === 0 || GOLD_FOOD_GOODS_IDS.has(n) ? n : null;
+    };
+    const a = pick(value);
+    if (a !== null) return a;
+    const b = pick(fallback);
+    return b !== null ? b : 0;
+}
+
+function readDepartConfig(): { autoDepart: boolean; foodId: number; gearId: number; petId: number; autoInvite: boolean; inviteMaxCount: number; autoBuyFood: boolean; autoBuyFoodGoodsId: number } {
     try {
         const accountId = process.env.FARM_ACCOUNT_ID || '';
         return normalizeTravelDepart(require('../models/store').getConfigSnapshot(accountId)?.travelDepart);
@@ -421,12 +441,12 @@ function itemText(items: any[]): string {
     }
 }
 
-async function sendTravel(method: string, requestType: any, payload: any, expectedErrorCodes: number[] = []): Promise<any> {
+async function sendTravel(method: string, requestType: any, payload: any, expectedErrorCodes: number[] = [], replyTypeName?: string): Promise<any> {
     const { sendMsgAsync } = require('../utils/network');
     const { types } = require('../utils/proto');
     const body = Buffer.from(requestType.encode(requestType.create(payload || {})).finish());
     const { body: replyBody } = await sendMsgAsync(TRAVEL_SERVICE, method, body, { expectedErrorCodes });
-    const replyName = `${method}Reply`;
+    const replyName = replyTypeName || `${method}Reply`;
     return types[replyName] ? types[replyName].decode(replyBody) : {};
 }
 
@@ -540,12 +560,13 @@ async function listSentInvites(): Promise<{ sentCount: number; invitableGids: nu
     const invitableGids: number[] = [];
     const seen = new Set<number>();
     for (const entry of entries) {
-        const gid = num(entry?.gid);
+        // 真实回包中条目 field 1 是好友资料 message（gid 在 friend.gid）；兼容旧的扁平 gid 写法。
+        const gid = num(entry?.friend?.gid ?? entry?.gid);
         if (gid <= 0 || seen.has(gid)) continue;
         seen.add(gid);
         if (num(entry?.invited) === 1) {
             invitedGids.push(gid);
-        } else if (num(entry?.can_invite) === 1) {
+        } else if (num(entry?.status ?? entry?.can_invite) === 1) {
             invitableGids.push(gid);
         }
     }
@@ -764,8 +785,9 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             result.skippedTravel = true;
             return result;
         }
-        const choice = chooseAutoItems(info?.bag, departCfg);
-        if (choice.missing) {
+        let choice = chooseAutoItems(info?.bag, departCfg);
+        const foodMissing = !!choice.missing && choice.foodId === 0;
+        if (choice.missing && !foodMissing) {
             logOnce(`川蜀纪行：${choice.missing}，暂不自动出发`, { result: 'skip' });
             return result;
         }
@@ -801,6 +823,20 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
                 ? `川蜀纪行：没有空闲宠物（${unknown.map(row => `${petName(row.pet_id)} ${petStatusText(row.status)}`).join('、')}），暂不出发`
                 : '川蜀纪行：没有空闲宠物，暂不出发', { result: 'skip' });
             return result;
+        }
+
+        if (foodMissing) {
+            // 没有可用食物：确认有可出发的宠物后，再尝试自动购买金币食物（避免没宠物时白花钱）
+            const boughtInfo = await tryAutoBuyFood(info, departCfg, nowMs);
+            const retry = boughtInfo ? chooseAutoItems(boughtInfo?.bag, departCfg) : null;
+            if (!retry || retry.missing) {
+                if (!boughtInfo || (retry && retry.missing && retry.foodId !== 0)) {
+                    logOnce(`川蜀纪行：${(retry && retry.missing) || choice.missing}，暂不自动出发`, { result: 'skip' });
+                }
+                return result;
+            }
+            info = boughtInfo;
+            choice = retry;
         }
 
         const food = { item_id: choice.foodId };
@@ -865,6 +901,7 @@ function startTravelAuto(scheduler: any, runExclusive: (name: string, fn: () => 
     rt.departFailUntil = 0;
     rt.inviteFailUntil = 0;
     rt.lastInvitedDepartedAt = 0;
+    rt.buyFoodFailUntil = 0;
     const skip = () => {
         try { if (require('./fnos-quiet-priority').isFnosIdleActive()) return true; } catch { /* ignore */ }
         try { return !!require('./fnos-timetable').miscShouldWait(); } catch { return false; }
@@ -893,6 +930,7 @@ function resetTravelAutoRuntime(): void {
     rt.departFailUntil = 0;
     rt.inviteFailUntil = 0;
     rt.lastInvitedDepartedAt = 0;
+    rt.buyFoodFailUntil = 0;
 }
 
 function normalizeTravelAuto(input: unknown, fallback = true): boolean {
@@ -971,7 +1009,9 @@ async function getTravelActivityStatus(): Promise<any> {
         else if (anyPetStatus(info, 2) || (num(info?.busy) > 0 && !anyPetStatus(info, 0) && !anyPetStatus(info, 1))) state = 'traveling';
         else if (anyPetStatus(info, 1)) state = 'preparing';
         const travelingPet = statuses.find(row => row.status === 2 || row.status === 1);
-        const visitedCities = await getTravelMap().catch(() => []);
+        const extras = await loadTravelExtras(info);
+        // 已解锁景点沿用游历地图结果（只请求一次 GetMap）
+        const visitedCities = (extras.map?.cities || []).filter((c: any) => c.unlocked).map((c: any) => ({ cityId: c.cityId, name: c.name, desc: c.desc, unlockedAt: c.unlockedAt, visitCount: c.visitCount }));
         const windowRemainSec = state === 'traveling' ? inviteWindowRemainSec(info, serverSec) : 0;
         const sentInfo = state === 'traveling' ? await listSentInvites().catch(() => null) : null;
         const history = (() => { try { return require('./travel-data').readTravelHistory(accountId); } catch { return []; } })();
@@ -999,6 +1039,12 @@ async function getTravelActivityStatus(): Promise<any> {
             },
             visitedCities,
             history,
+            explorerLevel: extras.explorerLevel,
+            shop: extras.shop,
+            map: extras.map,
+            cardBook: extras.cardBook,
+            diaries: extras.diaries,
+            diariesError: extras.diariesError,
         };
     } catch (e: any) {
         result.travelError = '读取宠物旅行状态失败：' + (e?.message || e);
@@ -1198,6 +1244,407 @@ async function inviteTravelManuallyExclusive(input: any = {}): Promise<any> {
     }
 }
 
+// ===== 2026-12-21：旅行商店（金币食物）、探险等级、游历地图、旅游纪念、旅行日记 =====
+
+const CARDBOOK_SERVICE = 'gamepb.cardbookpb.CardBookService';
+const SICHUAN_CARD_BOOK_ID = 1;
+const GOLD_FOOD_MAX_PRICE = 100000; // 金币食物价格上限（抓包均为 10000），超出视为异常价格不自动购买
+const MAX_BUY_COUNT = 99;
+const BUY_FOOD_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
+
+/** 金币食物商品白名单（2026-12-21 抓包）：价格 10000 金币。其余 30004/30008/30012/30016/30020 标价 20，为非金币商品。 */
+const GOLD_FOOD_GOODS: Array<{ goodsId: number; itemId: number; unlockLevel: number }> = [
+    { goodsId: 30001, itemId: 8010011, unlockLevel: 1 },  // 宠物香肠
+    { goodsId: 30005, itemId: 8010021, unlockLevel: 6 },  // 红薯干
+    { goodsId: 30009, itemId: 8010031, unlockLevel: 11 }, // 大鸡腿
+    { goodsId: 30013, itemId: 8010041, unlockLevel: 16 }, // 奶酪
+    { goodsId: 30017, itemId: 8010051, unlockLevel: 21 }, // 肉干
+];
+const GOLD_FOOD_GOODS_IDS = new Set(GOLD_FOOD_GOODS.map(g => g.goodsId));
+
+function isGoldFoodGoodsId(goodsId: number): boolean {
+    return GOLD_FOOD_GOODS_IDS.has(Number(goodsId));
+}
+
+function explorerLevelOf(info: any): number {
+    return Math.max(0, num(info?.unlock?.unlocked));
+}
+
+interface TravelShopGoodsDto {
+    goodsId: number;
+    itemId: number;
+    name: string;
+    price: number;
+    goldFood: boolean;
+    currencyText: string;
+    unlocked: boolean;
+    unlockLevel: number;
+    bagCount: number;
+    canBuy: boolean;
+}
+
+/** 旅行商店商品列表（来自 GetTravelInfo field 8）。 */
+function shopGoodsDto(info: any): TravelShopGoodsDto[] {
+    const shop = Array.isArray(info?.shop) ? info.shop : [];
+    const level = explorerLevelOf(info);
+    const seen = new Set<number>();
+    const out: TravelShopGoodsDto[] = [];
+    for (const g of shop) {
+        const goodsId = num(g?.goods_id);
+        if (goodsId <= 0 || seen.has(goodsId)) continue;
+        seen.add(goodsId);
+        const known = GOLD_FOOD_GOODS.find(x => x.goodsId === goodsId);
+        const itemId = num(g?.item_id) || known?.itemId || 0;
+        const price = num(g?.price);
+        const unlockLevel = num(g?.unlock?.unlock_lv) || known?.unlockLevel || 0;
+        const unlocked = num(g?.unlocked) === 1 || (unlockLevel > 0 && level >= unlockLevel);
+        // 金币食物：必须在白名单内，且价格为正、不是标价 20 的非金币档、不超过合理上限
+        const goldFood = isGoldFoodGoodsId(goodsId) && price > 0 && price !== 20 && price <= GOLD_FOOD_MAX_PRICE;
+        out.push({
+            goodsId,
+            itemId,
+            name: itemId > 0 ? itemName(itemId) : `商品 #${goodsId}`,
+            price,
+            goldFood,
+            currencyText: goldFood ? `${price} 金币` : '非金币商品（需游戏内购买）',
+            unlocked,
+            unlockLevel,
+            bagCount: itemId > 0 ? bagCount(info?.bag, itemId) : 0,
+            canBuy: goldFood && unlocked,
+        });
+    }
+    return out;
+}
+
+function goldGoodsForFoodItem(itemId: number): number {
+    return GOLD_FOOD_GOODS.find(g => g.itemId === Number(itemId))?.goodsId || 0;
+}
+
+/**
+ * 选择自动购买的金币食物商品。严格限制：必须在金币食物白名单内、已解锁、价格合理。
+ * - 自动出发指定了某款金币食物且已用完：优先买该食物对应的商品；
+ * - 否则按 autoBuyFoodGoodsId：0 = 已解锁最高档；指定商品未解锁时退回已解锁最高档。
+ */
+function chooseAutoBuyGoods(info: any, cfg: { foodId: number; autoBuyFoodGoodsId: number }): TravelShopGoodsDto | null {
+    const goods = shopGoodsDto(info).filter(g => g.goldFood && g.unlocked);
+    if (goods.length === 0) return null;
+    const byLevelDesc = [...goods].sort((a, b) => (b.unlockLevel - a.unlockLevel) || (b.goodsId - a.goodsId));
+    const highest = byLevelDesc[0] || goods.find(g => g.goodsId === 30001) || null;
+    if (cfg.foodId > 0) {
+        const wanted = goldGoodsForFoodItem(cfg.foodId);
+        const hit = wanted > 0 ? goods.find(g => g.goodsId === wanted) : null;
+        if (hit) return hit;
+        return highest;
+    }
+    if (cfg.autoBuyFoodGoodsId > 0) {
+        const hit = goods.find(g => g.goodsId === cfg.autoBuyFoodGoodsId);
+        if (hit) return hit;
+    }
+    return highest;
+}
+
+async function buyTravelGoods(goodsId: number, count: number): Promise<any> {
+    const { types } = require('../utils/proto');
+    return sendTravel('BuyGoods', types.TravelBuyGoodsRequest, { goods_id: goodsId, count }, [], 'TravelBuyGoodsReply');
+}
+
+/**
+ * 自动出发前没有可用食物时自动购买 1 份金币食物。
+ * 返回购买后的最新 info；未购买 / 失败返回 null（失败进入 10 分钟冷却）。
+ */
+async function tryAutoBuyFood(info: any, cfg: any, nowMs: number): Promise<any | null> {
+    if (!cfg?.autoBuyFood) return null;
+    if (nowMs < rt.buyFoodFailUntil) return null;
+    // 指定的食物若不是金币商店能买到的食物（如高级货币档食物），不擅自改买别的
+    if (cfg.foodId > 0 && goldGoodsForFoodItem(cfg.foodId) === 0) {
+        logOnce(`川蜀纪行：指定的食物 ${itemName(cfg.foodId)} 已用完，且它不是金币商店可购买的食物，暂不自动购买`, { result: 'skip' });
+        return null;
+    }
+    const goods = chooseAutoBuyGoods(info, cfg);
+    if (!goods) {
+        logOnce('川蜀纪行：背包无可用食物，且旅行商店没有已解锁的金币食物可购买，暂不自动出发', { result: 'skip' });
+        return null;
+    }
+    if (!isGoldFoodGoodsId(goods.goodsId) || !goods.goldFood || !goods.unlocked) return null;
+    try {
+        const reply = await buyTravelGoods(goods.goodsId, 1);
+        const next = reply?.info && typeof reply.info === 'object' && Object.keys(reply.info).length > 0 ? reply.info : await getTravelInfo();
+        if (bagCount(next?.bag, goods.itemId) <= 0) throw new Error('购买后背包中仍没有该食物');
+        rt.buyFoodFailUntil = 0;
+        rt.lastLog = '';
+        const cost = num(reply?.cost?.count) || goods.price;
+        log(`川蜀纪行：背包无可用食物，已自动花 ${cost} 金币购买 1 个${goods.name}`, { result: 'ok' });
+        return next;
+    } catch (e: any) {
+        rt.buyFoodFailUntil = nowMs + BUY_FOOD_FAIL_COOLDOWN_MS;
+        log(`川蜀纪行：自动购买金币食物 ${goods.name} 失败：${e?.message || e}，10 分钟后再试`, { result: 'error' }, true);
+        return null;
+    }
+}
+
+/** 手动购买金币食物（旅行商店）。只允许已解锁的金币商品，数量 1–99。 */
+async function buyTravelGoodsManually(input: any = {}): Promise<any> {
+    const fail = async (message: string) => ({ bought: false, message, status: await getTravelActivityStatus().catch(() => null) });
+    const goodsId = toItemId(input?.goodsId, 0);
+    const count = input?.count === undefined || input?.count === null || input?.count === '' ? 1 : Math.floor(Number(input.count));
+    if (!Number.isFinite(count) || count < 1 || count > MAX_BUY_COUNT) return fail(`购买数量需在 1–${MAX_BUY_COUNT} 之间`);
+    if (!isGoldFoodGoodsId(goodsId)) return fail('只能购买金币食物；非金币商品请在游戏内购买');
+    try {
+        const info = await getTravelInfo();
+        const goods = shopGoodsDto(info).find(g => g.goodsId === goodsId);
+        if (!goods) return fail('旅行商店里没有找到该商品');
+        if (!goods.goldFood) return fail('该商品不是金币商品，请在游戏内购买');
+        if (!goods.unlocked) return fail(`${goods.name} 需探险等级 ${goods.unlockLevel} 解锁，当前探险等级 ${explorerLevelOf(info)}`);
+        const reply = await buyTravelGoods(goodsId, count);
+        const boughtCount = num(reply?.bought?.count) || count;
+        const cost = num(reply?.cost?.count) || goods.price * count;
+        log(`川蜀纪行：手动购买 ${boughtCount} 个${goods.name}，花费 ${cost} 金币`, { result: 'ok' });
+        const status = await getTravelActivityStatus().catch(() => null);
+        return { bought: true, goodsId, count: boughtCount, cost, message: `已购买 ${boughtCount} 个${goods.name}，花费 ${cost} 金币`, status };
+    } catch (e: any) {
+        return fail('购买失败：' + (e?.message || e));
+    }
+}
+
+async function buyTravelGoodsManuallyExclusive(input: any = {}): Promise<any> {
+    try {
+        return await require('./automation-lock').runExclusiveAutomationTask('travel_buy_goods', () => buyTravelGoodsManually(input));
+    } catch {
+        return buyTravelGoodsManually(input);
+    }
+}
+
+async function sendCardBook(method: string, requestType: any, payload: any): Promise<any> {
+    const { sendMsgAsync } = require('../utils/network');
+    const { types } = require('../utils/proto');
+    const body = Buffer.from(requestType.encode(requestType.create(payload || {})).finish());
+    const { body: replyBody } = await sendMsgAsync(CARDBOOK_SERVICE, method, body);
+    const replyName = `${method}Reply`;
+    return types[replyName] ? types[replyName].decode(replyBody) : {};
+}
+
+function cardName(cardId: number): string {
+    try {
+        const { getItemById } = require('../config/gameConfig');
+        const name = getItemById(cardId)?.name;
+        if (name) return String(name);
+    } catch { /* ignore */ }
+    return `纪念卡 #${cardId}`;
+}
+
+/** 去掉 Unity 富文本标签（<b>、<color=...>、<size=..> 等），返回纯文本。 */
+function stripRichText(text: any): string {
+    return String(text ?? '')
+        .replace(/<\/?[a-zA-Z][^<>]*>/g, '')
+        .replace(/&nbsp;/g, ' ')
+        .trim();
+}
+
+async function getExplorerLevel(info: any): Promise<any> {
+    const level = explorerLevelOf(info);
+    const exp = Math.max(0, num(info?.unlock?.exp));
+    let bonus = 0;
+    let bonusKnown = false;
+    try {
+        const { types } = require('../utils/proto');
+        const reply = await sendTravel('GetTravelLevelBonus', types.GetTravelLevelBonusRequest, {});
+        bonus = Math.max(0, num(reply?.bonus?.bonus));
+        bonusKnown = true;
+    } catch { /* 加成读取失败不影响主页面 */ }
+    const percent = bonus / 100;
+    const percentText = Number.isInteger(percent) ? String(percent) : percent.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+    return {
+        level,
+        exp,
+        bonus,
+        bonusKnown,
+        bonusPercent: percent,
+        bonusText: bonusKnown ? (bonus > 0 ? `+${percentText}% 游历基础经验` : '暂无加成') : '加成未知',
+    };
+}
+
+async function getTravelMapDetailed(): Promise<any> {
+    const { types } = require('../utils/proto');
+    const { TRAVEL_CITIES, getTravelCityInfo } = require('./travel-data');
+    const reply = await sendTravel('GetMap', types.GetMapRequest, {});
+    const rows = new Map<number, any>();
+    for (const c of Array.isArray(reply?.cities) ? reply.cities : []) {
+        const cityId = num(c?.city_id);
+        if (cityId > 0) rows.set(cityId, c);
+    }
+    const ids = Array.from(new Set([...Object.keys(TRAVEL_CITIES || {}).map(Number), ...rows.keys()]));
+    const cities = ids.map((cityId) => {
+        const meta = getTravelCityInfo(cityId);
+        const c = rows.get(cityId);
+        const unlockedSec = num(c?.unlocked_at);
+        const unlocked = !!c && (unlockedSec > 0 || num(c?.visit_count) > 0);
+        const cardIds: number[] = Array.isArray(c?.card_ids) ? c.card_ids.map((v: any) => num(v)).filter((v: number) => v > 0) : [];
+        return {
+            cityId,
+            name: meta.name,
+            desc: meta.desc,
+            unlocked,
+            unlockedAt: unlockedSec > 0 ? unlockedSec * 1000 : null,
+            visitCount: num(c?.visit_count),
+            isNew: num(c?.is_new) === 1,
+            cards: cardIds.map((cardId: number) => ({ cardId, name: cardName(cardId) })),
+        };
+    });
+    return {
+        cities,
+        total: cities.length,
+        unlockedCount: cities.filter(c => c.unlocked).length,
+        newCount: cities.filter(c => c.isNew).length,
+        error: '',
+    };
+}
+
+async function getCardBookDto(): Promise<any> {
+    const { types } = require('../utils/proto');
+    const reply = await sendCardBook('GetCardBook', types.GetCardBookRequest, { book_id: SICHUAN_CARD_BOOK_ID, field_2: 0 });
+    const cards = (Array.isArray(reply?.cards) ? reply.cards : [])
+        .map((c: any) => {
+            const cardId = num(c?.card_id);
+            if (cardId <= 0) return null;
+            const petId = num(c?.pet_id);
+            const companionPetId = num(c?.companion_pet_id);
+            const obtained = num(c?.obtained_at);
+            return {
+                cardId,
+                name: cardName(cardId),
+                count: Math.max(1, num(c?.count)),
+                isNew: num(c?.is_new) === 1,
+                obtainedAt: obtained > 0 ? obtained * 1000 : null,
+                petId,
+                petName: petId > 0 ? petName(petId) : '',
+                companionPetId,
+                companionPetName: companionPetId > 0 ? petName(companionPetId) : '',
+            };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => a.cardId - b.cardId);
+    let totalCards = 0;
+    try {
+        const items = require('../config/gameConfig');
+        for (let id = 1700001; id <= 1700100; id++) if (items.getItemById(id)) totalCards++;
+    } catch { /* ignore */ }
+    return {
+        bookId: SICHUAN_CARD_BOOK_ID,
+        cards,
+        collected: cards.length,
+        totalCards: totalCards || null,
+        newCount: cards.filter((c: any) => c.isNew).length,
+        error: '',
+    };
+}
+
+const DIARY_REWARD_KIND: Record<number, string> = { 5: 'exp', 1: 'item', 2: 'card', 6: 'toy', 7: 'bean' };
+
+async function getDiariesDto(): Promise<any[]> {
+    const { types } = require('../utils/proto');
+    const { getTravelCityInfo } = require('./travel-data');
+    const reply = await sendTravel('GetDiaries', types.GetDiariesRequest, { page: 0 });
+    const list = (Array.isArray(reply?.diaries) ? reply.diaries : []).map((d: any) => {
+        const ts = num(d?.timestamp);
+        const petId = num(d?.pet_id);
+        const spotCityId = num(d?.spot_city_id);
+        const startCityId = num(d?.start_city_id);
+        return {
+            id: num(d?.id),
+            time: ts > 0 ? ts * 1000 : null,
+            dateText: String(d?.date_text || ''),
+            weather: String(d?.weather || ''),
+            content: stripRichText(d?.content),
+            areaName: String(d?.area_name || ''),
+            spotName: String(d?.spot_name || '') || (spotCityId > 0 ? getTravelCityInfo(spotCityId).name : ''),
+            startCityId,
+            spotCityId,
+            petId,
+            petName: String(d?.pet_type_name || '') || (petId > 0 ? petName(petId) : ''),
+            companionName: String(d?.companion_name || ''),
+            rewards: (Array.isArray(d?.rewards) ? d.rewards : []).map((r: any) => {
+                const itemId = num(r?.detail?.item?.item_id);
+                const type = num(r?.type);
+                if (itemId <= 0) return null;
+                return {
+                    type,
+                    kind: DIARY_REWARD_KIND[type] || 'item',
+                    itemId,
+                    name: type === 2 ? cardName(itemId) : itemName(itemId),
+                    count: num(r?.detail?.item?.count),
+                };
+            }).filter(Boolean),
+        };
+    });
+    return list.sort((a: any, b: any) => (b.id - a.id) || ((b.time || 0) - (a.time || 0)));
+}
+
+async function markTravelRedDot(type: number, id: number): Promise<any> {
+    const { types } = require('../utils/proto');
+    return sendTravel('MarkRedDot', types.MarkRedDotRequest, { target: { type, id } });
+}
+
+/**
+ * 清除红点：kind = 'map'（游历地图，id = 城市 ID）/ 'diary'（旅行日记，id = 日记序号，省略时取最新一篇）/ 'cards'（旅游纪念新卡）。
+ */
+async function clearTravelRedDot(input: any = {}): Promise<any> {
+    const fail = async (message: string) => ({ cleared: false, message, status: await getTravelActivityStatus().catch(() => null) });
+    const kind = String(input?.kind || '');
+    try {
+        if (kind === 'map') {
+            const cityId = toItemId(input?.id, 0);
+            if (cityId <= 0) return fail('缺少城市 ID');
+            await markTravelRedDot(2, cityId);
+        } else if (kind === 'diary') {
+            let diaryId = toItemId(input?.id, 0);
+            if (diaryId <= 0) {
+                const diaries = await getDiariesDto().catch(() => []);
+                diaryId = diaries[0]?.id || 0;
+            }
+            if (diaryId <= 0) return fail('暂无旅行日记');
+            await markTravelRedDot(3, diaryId);
+        } else if (kind === 'cards') {
+            const { types } = require('../utils/proto');
+            let ids: number[] = Array.isArray(input?.cardIds) ? input.cardIds.map((v: any) => num(v)).filter((v: number) => v > 0) : [];
+            if (ids.length === 0) {
+                const book = await getCardBookDto();
+                ids = book.cards.filter((c: any) => c.isNew).map((c: any) => c.cardId);
+            }
+            if (ids.length === 0) {
+                const status = await getTravelActivityStatus().catch(() => null);
+                return { cleared: true, count: 0, message: '没有新的纪念卡', status };
+            }
+            await sendCardBook('ClearNewCards', types.ClearNewCardsRequest, { card_ids: ids });
+            const status = await getTravelActivityStatus().catch(() => null);
+            return { cleared: true, count: ids.length, message: `已清除 ${ids.length} 张新纪念卡标记`, status };
+        } else {
+            return fail('未知的红点类型');
+        }
+        const status = await getTravelActivityStatus().catch(() => null);
+        return { cleared: true, message: '已清除红点', status };
+    } catch (e: any) {
+        return fail('清除红点失败：' + (e?.message || e));
+    }
+}
+
+/** 详情页附加数据：探险等级、商店、游历地图、旅游纪念、旅行日记。任一部分失败都降级，不影响主页面。 */
+async function loadTravelExtras(info: any): Promise<any> {
+    const [explorerLevel, map, cardBook, diaries] = await Promise.all([
+        getExplorerLevel(info).catch(() => null),
+        getTravelMapDetailed().catch((e: any) => ({ cities: [], total: 0, unlockedCount: 0, newCount: 0, error: '读取游历地图失败：' + (e?.message || e) })),
+        getCardBookDto().catch((e: any) => ({ bookId: SICHUAN_CARD_BOOK_ID, cards: [], collected: 0, totalCards: null, newCount: 0, error: '读取旅游纪念失败：' + (e?.message || e) })),
+        getDiariesDto().then(list => ({ list, error: '' })).catch((e: any) => ({ list: [], error: '读取旅行日记失败：' + (e?.message || e) })),
+    ]);
+    return {
+        explorerLevel,
+        shop: shopGoodsDto(info),
+        map,
+        cardBook,
+        diaries: diaries.list,
+        diariesError: diaries.error,
+    };
+}
+
 module.exports = {
     DEFAULT_TRAVEL_DEPART,
     normalizeTravelDepart,
@@ -1238,4 +1685,14 @@ module.exports = {
     normalizeTravelAuto,
     readEnabled,
     getTravelActivityStatus,
+    buyTravelGoodsManually: buyTravelGoodsManuallyExclusive,
+    clearTravelRedDot,
+    GOLD_FOOD_GOODS,
+    isGoldFoodGoodsId,
+    shopGoodsDto,
+    chooseAutoBuyGoods,
+    stripRichText,
+    getTravelMapDetailed,
+    getCardBookDto,
+    getDiariesDto,
 };
