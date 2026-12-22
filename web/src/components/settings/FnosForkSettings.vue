@@ -523,7 +523,7 @@ onMounted(() => {
             <BaseSwitch v-model="stealRatio.autoDeleteOnlineStealer" label="在线期间来偷菜的自动删除" />
           </div>
           <p class="fnos-hint text-gray-500 dark:text-gray-400">
-            只删上线之后新来偷菜的人，默认关，不删大号和小号。
+            只删上线之后新来偷菜的人，默认关，忽略偷牧草、不删大号和小号。
           </p>
           <div class="fnos-fork-card__footer">
             <BaseButton variant="primary" size="sm" :loading="stealSaving" @click="saveStealRatio">
