@@ -10,6 +10,12 @@
 #   4) 透传主程序参数，例如强制忽略本地密钥缓存、重新扫描微信内存：
 #        ~/qqfarm-export/export-qqfarm-groups.sh -no-cache
 #        ~/qqfarm-export/export-qqfarm-groups.sh -keys-cache ~/.qqfarm-export/keys-cache.json
+#   5) 时间范围：默认只提取最近 3 天内的群消息（分享链接超过 3 天即过期），可用 DAYS 或 -days 调整；
+#      -days 0 表示不限时间、提取全部历史：
+#        DAYS=7 ~/qqfarm-export/export-qqfarm-groups.sh
+#        ~/qqfarm-export/export-qqfarm-groups.sh -days 0
+#
+# 去重规则：同一个 uid 只保留最近发送的那条消息对应的链接，历史旧链接会被丢弃。
 #
 # 密钥缓存：主程序会先校验 ~/.qqfarm-export/keys-cache.json（仅本机，权限 0600），
 # 命中则直接解密导出，无需 sudo；缓存未命中或微信密钥已更新时，脚本会自动通过
@@ -19,6 +25,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="$HERE/qqfarm-export"
 GROUPS_FILE="${GROUPS_FILE:-$HERE/groups.txt}"
+
+# 提取最近多少天内的群消息（默认 3；0 表示不限时间）
+DAYS="${DAYS:-3}"
 
 # 如不想用 groups.txt，也可以直接在这里写群名数组 WECHAT_GROUPS（非空时优先于 groups.txt）：
 WECHAT_GROUPS=(
@@ -38,28 +47,42 @@ OUT_FILE="${OUT_FILE:-$REAL_HOME/Downloads/qqfarm-share.txt}"
 ARGS=(-out "$OUT_FILE")
 GROUP_ARGS=()
 EXTRA_ARGS=()
+DAYS_EXPLICIT=0
 
-# 以 - 开头的参数透传给主程序（如 -no-cache、-keys-cache 路径），其余视为群名
+# 需要带一个值的主程序选项：连同其后的值一起透传，避免把值（如 -days 3 里的 3）误当成群名
+takes_value() {
+  case "$1" in
+    -days|--days|-keys-cache|--keys-cache|-out|--out|-groups-file|--groups-file|-group|--group) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 以 - 开头的参数透传给主程序（如 -no-cache、-days 3、-days=3、-keys-cache 路径），其余视为群名
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -keys-cache|--keys-cache|-keys-cache=*|--keys-cache=*)
-      EXTRA_ARGS+=("$1")
-      if [[ $# -ge 2 ]]; then
-        EXTRA_ARGS+=("$2")
-        shift 2
-      else
-        shift
-      fi
-      ;;
-    -*)
-      EXTRA_ARGS+=("$1")
+    -days|--days|-days=*|--days=*) DAYS_EXPLICIT=1 ;;
+  esac
+  if takes_value "$1"; then
+    EXTRA_ARGS+=("$1")
+    if [[ $# -ge 2 ]]; then
+      EXTRA_ARGS+=("$2")
+      shift 2
+    else
       shift
-      ;;
-    *)
+    fi
+  elif [[ "$1" == -- ]]; then
+    shift
+    while [[ $# -gt 0 ]]; do
       GROUP_ARGS+=("$1")
       shift
-      ;;
-  esac
+    done
+  elif [[ "$1" == -* ]]; then
+    EXTRA_ARGS+=("$1")
+    shift
+  else
+    GROUP_ARGS+=("$1")
+    shift
+  fi
 done
 
 if [[ ${#GROUP_ARGS[@]} -gt 0 ]]; then
@@ -79,6 +102,11 @@ fi
 
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   ARGS+=("${EXTRA_ARGS[@]}")
+fi
+
+# 命令行未显式传 -days 时，按 DAYS（默认 3）附加
+if [[ $DAYS_EXPLICIT -eq 0 ]]; then
+  ARGS+=(-days "$DAYS")
 fi
 
 # 先以当前用户直接运行：命中本地密钥缓存时无需 sudo
