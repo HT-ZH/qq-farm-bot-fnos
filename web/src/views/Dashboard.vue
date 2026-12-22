@@ -13,7 +13,7 @@ import { getPlatformLabel, useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useRanchStore } from '@/stores/ranch'
 import { useStatusStore } from '@/stores/status'
-import { buildFarmSnapshot, buildRanchSnapshot, formatTodayDelta, formatUpdatedAt, mergeOverviewAssets, todayDeltaTone } from '@/utils/fnos-overview'
+import { buildFarmSnapshot, buildRanchSnapshot, formatUpdatedAt, mergeOverviewAssets } from '@/utils/fnos-overview'
 
 // 2026-11-23 首页合并概览：农场、牧场放在同一个首页（农场、牧场两个空间的「概览」都是这一页）。
 // 当前所在空间读实时数据；另一边读服务端缓存的快照（/api/fnos/overview-cache），不额外实时查游戏。
@@ -88,18 +88,6 @@ const ranchSnap = computed<OverviewSnapshot | null>(() => ranchLive.value
 
 // 今日农场 / 今日牧场的经验、资产、库存净增减（服务端按账号持久化当天基准）
 const todayDelta = ref<TodayDeltaView | null>(null)
-// 首页按类别分行展示：经验增减 / 资产增减 / 库存增减 各自独立一块（运行日志仍沿用 todayDeltaGroups 的合并分组）
-function deltaGroups(space: 'farm' | 'ranch') {
-  const side = todayDelta.value?.[space]
-  if (!side)
-    return []
-  const clean = (list: unknown) => (Array.isArray(list) ? list : []).filter((i: any) => i && typeof i === 'object' && Number.isFinite(Number(i.delta)))
-  return [
-    { key: 'exp', label: '经验', items: clean(side.exp) },
-    { key: 'assets', label: '资产', items: clean(side.assets) },
-    { key: 'stock', label: '库存', items: clean(side.stock) },
-  ].filter(g => g.items.length > 0)
-}
 
 async function loadCache(reset = true) {
   const id = String(currentAccountId.value || '')
@@ -521,51 +509,6 @@ useIntervalFn(loadDogBowl, 60000)
             </div>
           </div>
 
-          <!-- 今日统计 / 今日收益统计 -->
-          <div class="farm-card rounded-2xl bg-white p-4 shadow-md dark:bg-gray-800">
-            <h3 class="mb-2 flex items-center gap-2 text-sm font-display font-medium">
-              <span class="i-carbon-chart-column" /> <span>今日收益统计</span>
-            </h3>
-            <div v-for="g in groups" :key="g.space" class="ov-group">
-              <div class="ov-group__head">
-                <span>{{ g.name }}</span><small class="ov-stamp" :class="{ 'is-live': g.stamp.live }">{{ g.stamp.text }}</small>
-              </div>
-              <EmptyState v-if="g.space === 'farm' && g.stamp.live && !status?.connection?.connected" bare title="账号未登录" description="启动账号后显示今日统计" icon="i-carbon-connection-signal-off" />
-              <div v-if="g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-delta-label ov-delta-label--first">
-                操作统计
-              </div>
-              <dl v-if="g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-mini-grid">
-                <div v-for="item in g.snap.today" :key="item.key" class="ranch-todo ranch-todo--mini" :class="{ 'is-zero': !item.count }">
-                  <dt class="text-xs text-gray-500 dark:text-gray-400">
-                    {{ item.label }}
-                  </dt>
-                  <dd class="m-0 tabular-nums font-semibold">
-                    {{ item.count }}
-                  </dd>
-                </div>
-              </dl>
-              <div v-else-if="!g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-stamp">
-                {{ g.snap ? '暂无统计' : '暂无缓存' }}
-              </div>
-              <!-- 今日经验 / 资产 / 库存净增减：以当天第一次读到的真实数值为基准 -->
-              <template v-for="(grp, gi) in deltaGroups(g.space)" :key="grp.key">
-                <div class="ov-delta-label" :class="{ 'ov-delta-section': gi === 0 }">
-                  {{ grp.label }}增减
-                </div>
-                <dl class="ov-mini-grid">
-                  <div v-for="item in grp.items" :key="item.key" class="ranch-todo ranch-todo--mini" :class="{ 'is-zero': todayDeltaTone(item) === 'zero' }">
-                    <dt class="text-xs text-gray-500 dark:text-gray-400">
-                      {{ item.label }}
-                    </dt>
-                    <dd class="ov-delta m-0 tabular-nums font-semibold" :class="`is-${todayDeltaTone(item)}`">
-                      {{ formatTodayDelta(item) }}
-                    </dd>
-                  </div>
-                </dl>
-              </template>
-            </div>
-          </div>
-
           <!-- 农场生涯：游戏生涯接口的累计收获 / 累计偷菜 -->
           <section v-if="farmSnap?.career" class="ov-card ov-card--dense">
             <h3 class="ov-card__title ov-card__title--row">
@@ -941,38 +884,6 @@ useIntervalFn(loadDogBowl, 60000)
   white-space: nowrap;
 }
 
-.ov-delta-label--first {
-  margin-top: 0;
-}
-
-.ov-delta-section {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--ui-border);
-}
-
-.ov-delta-label {
-  margin: 6px 0 4px;
-  color: var(--ui-muted);
-  font-size: 11px;
-}
-
-.ov-delta.is-up {
-  color: #059669;
-}
-
-.ov-delta.is-down {
-  color: #f43f5e;
-}
-
-.dark .ov-delta.is-up {
-  color: #34d399;
-}
-
-.dark .ov-delta.is-down {
-  color: #fb7185;
-}
-
 .ov-tile__delta {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -1075,24 +986,6 @@ useIntervalFn(loadDogBowl, 60000)
   margin-bottom: 12px;
 }
 
-.ranch-todo {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 12px;
-  border-radius: 12px;
-  background: var(--ui-surface-soft);
-  font-variant-numeric: tabular-nums;
-}
-
-.ranch-todo b {
-  font-size: 15px;
-}
-
-.ranch-todo.is-zero {
-  opacity: 0.6;
-}
-
 .ranch-facilities {
   display: flex;
   flex-direction: column;
@@ -1162,20 +1055,6 @@ useIntervalFn(loadDogBowl, 60000)
   }
 }
 
-.ov-group + .ov-group {
-  padding-top: 12px;
-  border-top: 1px dashed var(--ui-border);
-}
-
-.ov-group__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-  color: var(--ui-muted);
-  font-size: 12px;
-}
-
 .ov-stamp {
   color: var(--ui-subtle);
   font-size: 11px;
@@ -1203,7 +1082,7 @@ useIntervalFn(loadDogBowl, 60000)
   cursor: default;
 }
 
-/* 紧凑：资产 / 库存 / 生涯 / 今日收益 / 待处理 不增加高度 */
+/* 紧凑：资产 / 库存 / 生涯 / 待处理 不增加高度 */
 .ov-card--dense {
   gap: 8px;
   padding: 14px 16px;
@@ -1253,24 +1132,5 @@ useIntervalFn(loadDogBowl, 60000)
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 14px;
   }
-}
-
-.ov-mini-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
-  gap: 6px;
-}
-
-.ranch-todo--mini {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
-  padding: 5px 9px;
-  border-radius: 10px;
-}
-
-.ranch-todo--mini b,
-.ranch-todo--mini dd {
-  font-size: 13px;
 }
 </style>

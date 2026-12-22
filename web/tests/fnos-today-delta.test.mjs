@@ -51,12 +51,21 @@ test('分组：经验与资产一组、库存一组；没有记录的一边不�
   assert.deepEqual(o.todayDeltaGroups(null, 'farm'), [])
 })
 
-test('首页今日收益统计显示增减；运行日志不再重复显示今日农场 / 今日牧场增减', () => {
+test('运行日志今日农场 / 今日牧场按操作统计、经验 / 资产 / 库存增减分段显示；首页右侧不再有今日收益统计', () => {
   const dash = readFileSync(new URL('../src/views/Dashboard.vue', import.meta.url), 'utf8')
   const log = readFileSync(new URL('../src/components/RunLogCard.vue', import.meta.url), 'utf8')
-  assert.match(dash, /deltaGroups\(g\.space\)/)
+  assert.match(log, /farmDeltaGroups/)
+  assert.match(log, /ranchDeltaGroups/)
+  assert.match(log, /todayDelta\.value = data\?\.ok \? \(data\.data\?\.todayDelta \|\| null\) : null/)
+  assert.match(log, /操作统计/)
+  assert.match(log, /\{\{ grp\.label \}\}增减/)
+  assert.match(log, /fnos-day-summary__section/)
+  // 经验、资产、库存各自一段
+  assert.match(log, /key: 'exp', label: '经验'/)
+  assert.match(log, /key: 'assets', label: '资产'/)
+  assert.match(log, /key: 'stock', label: '库存'/)
+  assert.doesNotMatch(dash, /今日收益统计/)
+  assert.doesNotMatch(dash, /deltaGroups/)
+  // 牧场经验/时仍用今日牧场经验增减估算，todayDelta 继续读取
   assert.match(dash, /todayDelta\.value = data\.data\?\.todayDelta/)
-  assert.doesNotMatch(log, /farmDeltaGroups/)
-  assert.doesNotMatch(log, /ranchDeltaGroups/)
-  assert.match(dash, /操作统计/)
 })
