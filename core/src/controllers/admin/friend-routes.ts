@@ -260,6 +260,25 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    // API: 清空本次运行的后台加好友任务日志/结果（任务运行中返回 409）
+    app.post('/api/friends/manual-add/clear-job', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        try {
+            const data = await ctx.provider.clearManualAddFriendsJob(id);
+            if (data && data.ok === false) {
+                const status = data.code === 'JOB_RUNNING' ? 409 : 400;
+                return res.status(status).json({ ok: false, error: data.error || '清空任务日志失败', code: data.code });
+            }
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            if (e && e.code === 'JOB_RUNNING') {
+                return res.status(409).json({ ok: false, error: e.message, code: 'JOB_RUNNING' });
+            }
+            handleApiError(res, e);
+        }
+    });
+
     // API: 清空当前账号「已申请过」的 GID 记录（用于「忽略已申请过的好友」过滤）
     app.post('/api/friends/manual-add/clear-applied', async (req: Request, res: Response) => {
         const id = getAccId(ctx, req);

@@ -124,6 +124,7 @@ let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null
 const previewing = ref(false)
 const starting = ref(false)
 const stopping = ref(false)
+const clearingJob = ref(false)
 const errorText = ref('')
 const infoText = ref('')
 
@@ -570,6 +571,42 @@ async function clearAppliedHistory() {
   }
 }
 
+/** 清空本次运行的任务日志/结果：仅任务已结束时可用；后端清空后刷新页面也不会恢复。 */
+async function clearJobLog() {
+  if (!currentAccountId.value || !hasJob.value || jobRunning.value || clearingJob.value)
+    return
+  clearingJob.value = true
+  statusSeq++
+  stopPolling()
+  errorText.value = ''
+  try {
+    const res = await api.post('/api/friends/manual-add/clear-job', {}, accountHeaders())
+    const payload = res.data || {}
+    if (payload.ok === false) {
+      errorText.value = getApiErrorMessage(payload, '清空日志失败')
+      return
+    }
+    statusSeq++
+    job.value = null
+    failedCopied.value = false
+    if (failedCopiedTimer) {
+      clearTimeout(failedCopiedTimer)
+      failedCopiedTimer = null
+    }
+    if (typeof payload.data?.appliedRecordCount === 'number')
+      appliedRecordCount.value = payload.data.appliedRecordCount
+    infoText.value = '已清空本次运行的任务日志与结果'
+  }
+  catch (error: any) {
+    errorText.value = getApiErrorMessage(error, '清空日志失败')
+    if (error?.response?.status === 409)
+      void fetchStatus()
+  }
+  finally {
+    clearingJob.value = false
+  }
+}
+
 async function stopSending() {
   if (!currentAccountId.value)
     return
@@ -813,16 +850,15 @@ async function copyCommand(cmd: string) {
     <div class="manual-friend-add__row manual-friend-add__history">
       <span class="manual-friend-add__detail">已记录 {{ appliedRecordCount }} 个申请过的 GID</span>
       <BaseButton
-        v-if="appliedRecordCount > 0 || clearConfirming"
         :variant="clearConfirming ? 'danger' : 'secondary'"
         size="sm"
         :loading="clearing"
-        :disabled="clearing || props.disabled || !currentAccountId || jobRunning"
+        :disabled="appliedRecordCount === 0 || clearing || starting || props.disabled || !currentAccountId || jobRunning"
         @click="clearAppliedHistory"
       >
-        {{ clearConfirming ? '确认清空' : '清空记录' }}
+        {{ clearConfirming ? '确认清空之前的申请记录？' : '清空之前的申请记录' }}
       </BaseButton>
-      <span v-if="clearConfirming" class="manual-friend-add__detail">再点一次「确认清空」，清空后这些 GID 下次可以再次申请</span>
+      <span v-if="clearConfirming" class="manual-friend-add__detail">再点一次「确认清空之前的申请记录？」，清空后这些 GID 下次可以再次申请</span>
     </div>
     <p v-if="infoText" class="manual-friend-add__result">
       {{ infoText }}
@@ -878,6 +914,18 @@ async function copyCommand(cmd: string) {
       </details>
     </div>
     <div v-if="hasJob && job" class="manual-friend-add__summary">
+      <div class="manual-friend-add__job-toolbar">
+        <BaseButton
+          variant="secondary"
+          size="sm"
+          :loading="clearingJob"
+          :disabled="!hasJob || jobRunning || clearingJob || props.disabled || !currentAccountId"
+          @click="clearJobLog"
+        >
+          清空日志
+        </BaseButton>
+        <span class="manual-friend-add__detail">{{ jobRunning ? '任务运行中，结束后可清空日志' : '清空本次运行的任务日志与结果' }}</span>
+      </div>
       <p class="manual-friend-add__bar">
         后台任务：共 {{ job.inputLines }} 行 · 去重 {{ job.duplicatesRemoved }} 条 · 已是好友 {{ job.existingFriendCount }} 条 · 已申请过 {{ job.appliedBeforeCount || 0 }} 条<template v-if="job.ignoreApplied === false">
           （未忽略）
@@ -948,6 +996,14 @@ async function copyCommand(cmd: string) {
 </template>
 
 <style scoped>
+.manual-friend-add__job-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
 .manual-friend-add__raw {
   flex: 1 1 100%;
   display: block;

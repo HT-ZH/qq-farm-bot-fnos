@@ -969,6 +969,33 @@ function stopManualAddFriendsJob(reason?: string): any {
     return snapshotJob();
 }
 
+/**
+ * 清空本次运行的后台加好友任务日志/结果（仅清内存中的任务快照，不影响「已申请过」记录）。
+ * 任务仍在运行（或正在启动）时拒绝清空。
+ */
+function clearManualAddFriendsJob(): any {
+    if (currentJob?.running || jobStarting) {
+        throw Object.assign(new Error('批量加好友任务正在运行中，请先停止后再清空日志'), { code: 'JOB_RUNNING' });
+    }
+    const prev = currentJob;
+    currentJob = null;
+    if (prev) {
+        log('好友', '手动加好友：已清空本次运行的任务日志与结果', {
+            module: 'friend',
+            event: '手动加好友清空任务日志',
+            result: 'ok',
+            jobId: prev.jobId,
+        });
+    }
+    return {
+        ok: true,
+        cleared: true,
+        hadJob: Boolean(prev),
+        job: null,
+        appliedRecordCount: currentAppliedRecordCount(),
+    };
+}
+
 module.exports = {
     MAX_LINES_PER_REQUEST,
     MAX_PREVIEW_LINES,
@@ -986,6 +1013,7 @@ module.exports = {
     startManualAddFriendsJob,
     getManualAddFriendsJobStatus,
     stopManualAddFriendsJob,
+    clearManualAddFriendsJob,
     clearManualAddAppliedHistory,
     loadAppliedGids: (accountId?: string, options?: ManualAddOptions) => appliedStore.loadAppliedGids(accountId, options || {}),
     recordAppliedGid: (accountId: string | undefined, gid: number, method: string, options?: ManualAddOptions) => appliedStore.recordAppliedGid(accountId, gid, method, options || {}),

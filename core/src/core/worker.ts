@@ -1342,6 +1342,9 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'stopManualAddFriendsJob': // 停止后台加好友任务
                     result = require('../services/friend/manual-friend-add').stopManualAddFriendsJob('用户停止');
                     break;
+                case 'clearManualAddFriendsJob': // 清空本次运行的后台加好友任务日志/结果（运行中拒绝）
+                    result = require('../services/friend/manual-friend-add').clearManualAddFriendsJob();
+                    break;
                 case 'clearManualAddAppliedHistory': // 清空当前账号「已申请过」的 GID 记录
                     result = require('../services/friend/manual-friend-add').clearManualAddAppliedHistory();
                     break;

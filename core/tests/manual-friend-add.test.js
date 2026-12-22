@@ -907,3 +907,66 @@ test('失败保留原始信息：预览的无效行带 rawInput，日志不含�
     assert.deepEqual(res.invalidItems.map(i => i.rawInput), [bad, 'not a gid']);
     assertNoSecretsInLogs(logs);
 });
+
+test('清空日志：无任务时调用 clearManualAddFriendsJob 返回成功', () => {
+    const { mod } = harness({ platform: 'wx' });
+    assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
+    const res = mod.clearManualAddFriendsJob();
+    assert.equal(res.ok, true);
+    assert.equal(res.cleared, true);
+    assert.equal(res.hadJob, false);
+    assert.equal(res.job, null);
+    assert.equal(typeof res.appliedRecordCount, 'number');
+    assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
+});
+
+test('清空日志：已完成的任务清空后 getManualAddFriendsJobStatus 返回无任务，且不影响已申请记录', async () => {
+    const h = harness({ platform: 'wx' });
+    const started = await h.mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901')].join('\n') }, { delayMs: 0 });
+    assert.equal(started.ok, true);
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.equal(h.mod.getManualAddFriendsJobStatus().hasJob, true);
+    const appliedBefore = h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir });
+    assert.equal(appliedBefore, 2);
+    const res = h.mod.clearManualAddFriendsJob();
+    assert.equal(res.ok, true);
+    assert.equal(res.hadJob, true);
+    assert.equal(res.job, null);
+    assert.equal(typeof res.appliedRecordCount, 'number');
+    const after = h.mod.getManualAddFriendsJobStatus();
+    assert.equal(after.hasJob, false);
+    assert.equal(after.running, false);
+    assert.deepEqual(after.results, []);
+    // 清空任务日志不影响持久化的「已申请过」记录
+    assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), appliedBefore);
+    // 再次清空仍然成功
+    assert.equal(h.mod.clearManualAddFriendsJob().hadJob, false);
+});
+
+test('清空日志：运行中的任务调用 clearManualAddFriendsJob 抛出 JOB_RUNNING 且不清空', async () => {
+    const { mod } = harness({ platform: 'wx' });
+    const started = await mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901'), share('3456789012')].join('\n') }, { delayMs: 60 });
+    assert.equal(started.running, true);
+    assert.throws(() => mod.clearManualAddFriendsJob(), (err) => {
+        assert.equal(err.code, 'JOB_RUNNING');
+        assert.match(err.message, /正在运行/);
+        return true;
+    });
+    const mid = mod.getManualAddFriendsJobStatus();
+    assert.equal(mid.hasJob, true);
+    assert.equal(mid.jobId, started.jobId);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    assert.equal(mod.getManualAddFriendsJobStatus().processed, 3);
+    const cleared = mod.clearManualAddFriendsJob();
+    assert.equal(cleared.hadJob, true);
+    assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
+});
+
+test('清空日志：已停止的任务可以清空', async () => {
+    const { mod } = harness({ platform: 'wx' });
+    await mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901'), share('3456789012')].join('\n') }, { delayMs: 60 });
+    mod.stopManualAddFriendsJob('用户停止');
+    assert.ok(await waitFor(() => !mod.getManualAddFriendsJobStatus().running));
+    assert.equal(mod.clearManualAddFriendsJob().hadJob, true);
+    assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
+});
