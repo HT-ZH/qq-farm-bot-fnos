@@ -16,7 +16,7 @@ const { CONFIG } = require('../../config/config');
 const { sendMsgAsync } = require('../../utils/network');
 const { types } = require('../../utils/proto');
 const { toLong, log, sleep } = require('../../utils/utils');
-const { enterFriendFarm, leaveFriendFarm } = require('./api');
+const { enterFriendFarm, leaveFriendFarm, getAllFriends } = require('./api');
 const { sendReportArkClick } = require('../invite');
 
 type ManualAddMode = 'auto' | 'share_link' | 'gid';
@@ -44,9 +44,36 @@ interface ManualAddItemResult {
     error?: string;
     errorCode?: number;
     errorMessage?: string;
+    skipped?: boolean;
+    skipReason?: 'already_friend';
+}
+
+interface PendingItem {
+    raw: string;
+    maskedInput: string;
+    gid: number;
+    inputType: InputType;
+    method: ItemMethod;
+}
+
+interface ExistingFriendsResult {
+    checked: boolean;
+    gids: Set<number>;
+    count: number;
+    partial: boolean;
+    error?: string;
+}
+
+interface ManualAddOptions {
+    platform?: string;
+    sleepFn?: (ms: number) => Promise<void>;
+    /** 仅供内部 / 单测覆盖；默认 false = 总是先比对当前好友列表 */
+    skipExistingCheck?: boolean;
+    getAllFriendsFn?: () => Promise<any>;
 }
 
 const MAX_LINES_PER_REQUEST = 50;
+const MAX_PREVIEW_LINES = 5000;
 const ITEM_DELAY_MS = 2000;
 
 function isWxPlatform(platform: unknown = CONFIG.platform): boolean {
@@ -161,6 +188,132 @@ function sanitizeInput(parsed: ParsedLine): string {
     return parsed.line.slice(0, 40).replace(/(openid|share_key)=[^&\s]*/gi, '$1=***');
 }
 
+function gidOf(friend: any): number {
+    const raw = friend?.gid;
+    if (raw === undefined || raw === null) return 0;
+    const n = typeof raw === 'object' && typeof raw.toNumber === 'function' ? raw.toNumber() : Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 读取当前账号的好友 GID 集合。失败或 QQ 好友列表不完整（partial）时 checked=false，
+ * 调用方必须明确报错，不能当作「没有已有好友」继续发送。
+ */
+async function loadExistingFriendGids(getAllFriendsFn?: () => Promise<any>): Promise<ExistingFriendsResult> {
+    const fetcher = getAllFriendsFn || (() => getAllFriends());
+    try {
+        const reply: any = await fetcher();
+        if (!reply || typeof reply !== 'object') {
+            return { checked: false, gids: new Set(), count: 0, partial: false, error: '获取当前账号好友列表失败：回包为空' };
+        }
+        const list: any[] | null = Array.isArray(reply.game_friends)
+            ? reply.game_friends
+            : (Array.isArray(reply.gameFriends) ? reply.gameFriends : (Array.isArray(reply) ? reply : null));
+        if (!list) {
+            return { checked: false, gids: new Set(), count: 0, partial: false, error: '获取当前账号好友列表失败：回包中没有好友列表' };
+        }
+        const gids = new Set<number>();
+        for (const f of list) {
+            const gid = gidOf(f);
+            if (gid > 0) gids.add(gid);
+        }
+        const partial = reply.partial === true;
+        return {
+            checked: !partial,
+            gids,
+            count: gids.size,
+            partial,
+            ...(partial ? { error: '当前账号好友列表只获取到一部分（partial），无法确认哪些已是好友，请稍后重试' } : {}),
+        };
+    } catch (error: any) {
+        const msg = String(error?.errorMessage || error?.message || error || '未知错误');
+        return { checked: false, gids: new Set(), count: 0, partial: false, error: `获取当前账号好友列表失败：${msg}` };
+    }
+}
+
+/**
+ * 导入预览：解析、按 GID 去重、比对当前账号好友列表，返回待发送列表（含原始行，供前端分批提交）。
+ * 不发送任何好友申请。日志只记录数量，不记录原始行。
+ * @param payload { text?: string, lines?: string[], mode?: 'auto'|'share_link'|'gid' }，最多 5000 行
+ */
+async function previewManualAddFriends(payload: any = {}, options: ManualAddOptions = {}): Promise<any> {
+    const mode = normalizeMode(payload?.mode);
+    const wx = isWxPlatform(options.platform ?? CONFIG.platform);
+    const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
+    const base = {
+        mode,
+        platform: wx ? 'wx' : 'qq',
+        inputLines: rawLines.length,
+        validLines: 0,
+        invalidLines: 0,
+        duplicatesRemoved: 0,
+        existingFriendCount: 0,
+        pendingCount: 0,
+        friendListCount: 0,
+        friendListChecked: false,
+        pendingItems: [] as PendingItem[],
+        skippedExistingGids: [] as number[],
+        invalidItems: [] as Array<{ maskedInput: string; error: string }>,
+    };
+    if (rawLines.length === 0) {
+        return { ok: false, error: '请输入或导入至少一行 GID 或分享链接', ...base };
+    }
+    if (rawLines.length > MAX_PREVIEW_LINES) {
+        return { ok: false, error: `一次最多预览 ${MAX_PREVIEW_LINES} 行（本次 ${rawLines.length} 行）`, ...base };
+    }
+
+    const items = parseAndDedupe(rawLines);
+    const existing = await loadExistingFriendGids(options.getAllFriendsFn);
+    const pendingItems: PendingItem[] = [];
+    const skippedExistingGids: number[] = [];
+    const invalidItems: Array<{ maskedInput: string; error: string }> = [];
+    let validLines = 0;
+    for (const parsed of items) {
+        const choice = chooseMethod(parsed, mode, wx);
+        const gidText = parsed.pureGid || parsed.uid;
+        const gid = gidText ? Number(gidText) : 0;
+        if (choice.error || gid <= 0) {
+            invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid' });
+            continue;
+        }
+        validLines++;
+        if (existing.gids.has(gid)) {
+            skippedExistingGids.push(gid);
+            continue;
+        }
+        pendingItems.push({
+            raw: parsed.line,
+            maskedInput: sanitizeInput(parsed),
+            gid,
+            inputType: choice.inputType,
+            method: choice.method,
+        });
+    }
+    const result = {
+        ok: existing.checked,
+        ...(existing.checked ? {} : { error: existing.error || '未能确认当前账号好友列表，已停止过滤' }),
+        ...base,
+        validLines,
+        invalidLines: invalidItems.length,
+        duplicatesRemoved: rawLines.length - items.length,
+        existingFriendCount: skippedExistingGids.length,
+        pendingCount: pendingItems.length,
+        friendListCount: existing.count,
+        friendListChecked: existing.checked,
+        friendListPartial: existing.partial,
+        // 好友列表没确认时不给出待发送列表，避免前端拿去直接发送
+        pendingItems: existing.checked ? pendingItems : [],
+        skippedExistingGids,
+        invalidItems: invalidItems.slice(0, 50),
+    };
+    log('好友', `手动加好友预览（${mode}）：共 ${result.inputLines} 行，去重 ${result.duplicatesRemoved} 条，有效 ${validLines} 条，无效 ${invalidItems.length} 条，已是好友 ${skippedExistingGids.length} 条，待发送 ${result.pendingItems.length} 条，好友列表${existing.checked ? `已核对（${existing.count} 位）` : '未能核对'}`, {
+        module: 'friend',
+        event: '手动加好友预览',
+        result: existing.checked ? 'ok' : 'error',
+    });
+    return result;
+}
+
 async function sendApplyFriend(gid: number, applyKey: string): Promise<void> {
     if (!types.ApplyFriendRequest || !types.ApplyFriendReply) {
         throw new Error('ApplyFriend 接口类型未加载');
@@ -233,18 +386,19 @@ async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean)
     return applyByGid(base.gid, base);
 }
 
-function logSummary(mode: ManualAddMode, summary: { total: number; okCount: number; failCount: number; results: ManualAddItemResult[] }): void {
+function logSummary(mode: ManualAddMode, summary: { total: number; okCount: number; failCount: number; skippedCount: number; results: ManualAddItemResult[] }): void {
     const detail = summary.results.map((r) => {
-        const state = r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`;
+        const state = r.skipped ? '已是好友跳过' : (r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`);
         return `${r.gid || '-'}:${r.method || '未执行'}:${state}`;
     }).join('，');
-    log('好友', `手动加好友（${mode}）：共 ${summary.total} 条，成功 ${summary.okCount}，失败 ${summary.failCount}${detail ? `；${detail}` : ''}`, {
+    log('好友', `手动加好友（${mode}）：共 ${summary.total} 条，成功 ${summary.okCount}，跳过 ${summary.skippedCount}，失败 ${summary.failCount}${detail ? `；${detail}` : ''}`, {
         module: 'friend',
         event: '手动加好友',
         result: summary.failCount === 0 ? 'ok' : 'error',
         mode,
         total: summary.total,
         okCount: summary.okCount,
+        skippedCount: summary.skippedCount,
         failCount: summary.failCount,
     });
 }
@@ -253,12 +407,12 @@ function logSummary(mode: ManualAddMode, summary: { total: number; okCount: numb
  * 在线手动加好友入口。
  * @param payload { text?: string, lines?: string[], mode?: 'auto'|'share_link'|'gid' }
  */
-async function manualAddFriends(payload: any = {}, options: { platform?: string; sleepFn?: (ms: number) => Promise<void> } = {}): Promise<any> {
+async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {}): Promise<any> {
     const mode = normalizeMode(payload?.mode);
     const wx = isWxPlatform(options.platform ?? CONFIG.platform);
     const sleepFn = options.sleepFn || sleep;
     const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
-    const empty = { mode, platform: wx ? 'wx' : 'qq', total: 0, okCount: 0, failCount: 0, results: [] };
+    const empty = { mode, platform: wx ? 'wx' : 'qq', total: 0, okCount: 0, skippedCount: 0, failCount: 0, results: [] };
     if (rawLines.length === 0) {
         return { ok: false, error: '请输入至少一行 GID 或分享链接', ...empty };
     }
@@ -267,21 +421,60 @@ async function manualAddFriends(payload: any = {}, options: { platform?: string;
     }
 
     const items = parseAndDedupe(rawLines);
-    const results: ManualAddItemResult[] = [];
-    for (let i = 0; i < items.length; i++) {
-        if (i > 0) await sleepFn(ITEM_DELAY_MS);
-        results.push(await processItem(items[i], mode, wx));
+    // 默认总是先比对当前账号好友列表；只有内部 / 单测显式 skipExistingCheck 才跳过。
+    const checkExisting = options.skipExistingCheck !== true;
+    let existing: ExistingFriendsResult = { checked: false, gids: new Set(), count: 0, partial: false };
+    if (checkExisting) {
+        existing = await loadExistingFriendGids(options.getAllFriendsFn);
+        if (!existing.checked) {
+            return {
+                ok: false,
+                error: `${existing.error || '未能确认当前账号好友列表'}，为避免重复申请，本次未发送任何好友申请`,
+                friendListChecked: false,
+                ...empty,
+                inputLines: rawLines.length,
+            };
+        }
     }
-    const okCount = results.filter(r => r.ok).length;
+
+    const results: ManualAddItemResult[] = [];
+    let sentAny = false;
+    for (const parsed of items) {
+        const gidText = parsed.pureGid || parsed.uid;
+        const gid = gidText ? Number(gidText) : 0;
+        if (checkExisting && gid > 0 && existing.gids.has(gid)) {
+            const choice = chooseMethod(parsed, mode, wx);
+            results.push({
+                ok: true,
+                skipped: true,
+                skipReason: 'already_friend',
+                input: sanitizeInput(parsed),
+                inputType: choice.inputType,
+                method: choice.method,
+                gid,
+            });
+            continue;
+        }
+        // 只在真正处理（发出请求或校验失败）的条目之间间隔 2 秒；跳过的已有好友不等待
+        if (sentAny) await sleepFn(ITEM_DELAY_MS);
+        results.push(await processItem(parsed, mode, wx));
+        sentAny = true;
+    }
+    const skippedCount = results.filter(r => r.skipped).length;
+    const okCount = results.filter(r => r.ok && !r.skipped).length;
+    const failCount = results.filter(r => !r.ok).length;
     const summary = {
-        ok: okCount > 0,
+        ok: failCount === 0 && (okCount > 0 || skippedCount > 0),
         mode,
         platform: wx ? 'wx' : 'qq',
         inputLines: rawLines.length,
         duplicatesRemoved: rawLines.length - items.length,
         total: results.length,
         okCount,
-        failCount: results.length - okCount,
+        skippedCount,
+        failCount,
+        friendListChecked: checkExisting ? existing.checked : false,
+        friendListCount: existing.count,
         results,
     };
     logSummary(mode, summary);
@@ -290,6 +483,7 @@ async function manualAddFriends(payload: any = {}, options: { platform?: string;
 
 module.exports = {
     MAX_LINES_PER_REQUEST,
+    MAX_PREVIEW_LINES,
     ITEM_DELAY_MS,
     normalizeMode,
     splitInputLines,
@@ -298,4 +492,6 @@ module.exports = {
     chooseMethod,
     sanitizeInput,
     manualAddFriends,
+    previewManualAddFriends,
+    loadExistingFriendGids,
 };

@@ -177,6 +177,31 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    // API: 手动加好友导入预览（解析、去重、过滤当前账号已有好友，不发送申请）
+    // body: { text?: string, lines?: string[], mode?: 'auto' | 'share_link' | 'gid' }，最多 5000 行
+    app.post('/api/friends/manual-add/preview', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const text = typeof body.text === 'string' ? body.text : '';
+        const lines = Array.isArray(body.lines) ? body.lines.map((v: unknown) => String(v ?? '')) : undefined;
+        if (!text.trim() && !(lines && lines.some((l: string) => l.trim()))) {
+            return res.status(400).json({ ok: false, error: '请输入或导入至少一行 GID 或分享链接' });
+        }
+        const mode = typeof body.mode === 'string' ? body.mode : 'auto';
+
+        try {
+            const data = await ctx.provider.previewManualAddFriends(id, { text, ...(lines ? { lines } : {}), mode });
+            if (data && data.ok === false) {
+                return res.status(400).json({ ok: false, error: data.error || '预览失败', data });
+            }
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
     // API: 游戏内删除好友
     app.post('/api/friend/:gid/delete', async (req: Request, res: Response) => {
         const id = getAccId(ctx, req);
