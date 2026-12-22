@@ -785,3 +785,125 @@ test('enterFriendFarm：带 shareKey 时编码 host_gid / reason=5 / host_type=0
     assert.deepEqual(sent[2].req, { host_gid: 333, reason: 5 });
     assert.equal(sent[2].opts.priority, 'low');
 });
+
+// ===== 失败条目保留原始输入（rawInput），只回给前端，不写日志、不落盘 =====
+
+const SECRET_OPENID = 'test_openid_1234567890123456';
+const SECRET_SHARE_KEY = '0123456789abcdef0123456789abcdef';
+
+function assertNoSecretsInLogs(logs) {
+    const logText = JSON.stringify(logs);
+    assert.ok(!logText.includes(SECRET_OPENID), '日志不应包含 openid');
+    assert.ok(!logText.includes(SECRET_SHARE_KEY), '日志不应包含 share_key');
+    assert.ok(!logText.includes('share_key='), '日志不应包含原始分享链接');
+    assert.ok(!logText.includes('rawInput'), '日志不应包含 rawInput');
+}
+
+test('失败保留原始信息：Enter 成功但没有 apply_key 时，结果带 rawInput 与非敏感 enterInfo', async () => {
+    const { mod, logs } = harness({ platform: 'wx', enter: () => ({ is_tourist: 1, basic: { name: '昵称不应出现', open_id: SECRET_OPENID }, lands: [{}, {}, {}] }) });
+    const line = share('1234567890');
+    const res = await mod.manualAddFriends({ text: line, mode: 'share_link' });
+    const r = res.results[0];
+    assert.equal(r.ok, false);
+    assert.equal(r.rawInput, line);
+    assert.equal(r.enterInfo, 'Enter 回包：is_tourist=true，basic=有，lands=3');
+    assert.ok(!r.enterInfo.includes('昵称'));
+    assert.ok(!r.enterInfo.includes(SECRET_OPENID));
+    assertNoSecretsInLogs(logs);
+});
+
+test('失败保留原始信息：Enter 报错与 ApplyFriend 报错的条目都带 rawInput，并保留原始错误码与错误消息', async () => {
+    const h1 = harness({ platform: 'wx', enter: () => { throw gameError(100200, '分享已失效'); } });
+    const line = share('1234567890');
+    const r1 = (await h1.mod.manualAddFriends({ text: line, mode: 'share_link' })).results[0];
+    assert.equal(r1.ok, false);
+    assert.equal(r1.enterOk, false);
+    assert.equal(r1.rawInput, line);
+    assert.equal(r1.errorCode, 100200);
+    assert.equal(r1.errorMessage, '分享已失效');
+    assert.equal(r1.enterInfo, undefined);
+    assertNoSecretsInLogs(h1.logs);
+
+    const h2 = harness({ platform: 'wx', applyError: gameError(100001, '已申请') });
+    const r2 = (await h2.mod.manualAddFriends({ text: line, mode: 'share_link' })).results[0];
+    assert.equal(r2.ok, false);
+    assert.equal(r2.rawInput, line);
+    assert.equal(r2.errorCode, 100001);
+    assert.equal(r2.errorMessage, '已申请');
+    assertNoSecretsInLogs(h2.logs);
+
+    // 没有单独 errorMessage 的异常：用异常消息兜底，不吞掉原文
+    const h3 = harness({ platform: 'wx', applyError: new Error('socket hang up') });
+    const r3 = (await h3.mod.manualAddFriends({ text: '2345678901' })).results[0];
+    assert.equal(r3.ok, false);
+    assert.equal(r3.rawInput, '2345678901');
+    assert.equal(r3.errorMessage, 'socket hang up');
+});
+
+test('失败保留原始信息：成功条目与跳过条目不带 rawInput；单次发送中的无效行带 rawInput', async () => {
+    const { mod, logs } = harness({ platform: 'wx', friends: [3456789012], applyError: undefined });
+    const okLine = share('1234567890');
+    const res = await mod.manualAddFriends({ text: [okLine, share('3456789012'), 'not a gid'].join('\n') });
+    const ok = res.results.find(r => r.gid === 1234567890);
+    const skipped = res.results.find(r => r.gid === 3456789012);
+    const invalid = res.results.find(r => !r.gid);
+    assert.equal(ok.ok, true);
+    assert.equal('rawInput' in ok, false);
+    assert.equal(skipped.skipped, true);
+    assert.equal('rawInput' in skipped, false);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.rawInput, 'not a gid');
+    assertNoSecretsInLogs(logs);
+});
+
+test('失败保留原始信息：后台任务结果与状态查询透传失败条目 rawInput，无效行也带 rawInput，成功条目不带', async () => {
+    const failLine = share('1234567890');
+    const okLine = share('2345678901');
+    const { mod, logs, storeDir, accountId } = harness({
+        platform: 'wx',
+        enter: gid => (gid === 1234567890 ? { is_tourist: 1, lands: [] } : { apply_key: 'abcdef0123456789:' + gid }),
+    });
+    const res = await mod.startManualAddFriendsJob({ text: [failLine, okLine, 'garbage line', share('3456789012')].join('\n') }, { delayMs: 0 });
+    assert.equal(res.ok, true);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    const end = mod.getManualAddFriendsJobStatus();
+    assert.equal(end.failCount, 1);
+    assert.equal(end.okCount, 2);
+    const failed = end.results.find(r => r.gid === 1234567890);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.rawInput, failLine);
+    assert.equal(failed.enterInfo, 'Enter 回包：is_tourist=true，basic=无，lands=0');
+    for (const r of end.results.filter(r => r.ok)) assert.equal('rawInput' in r, false);
+    assert.equal(end.invalidItems.length, 1);
+    assert.equal(end.invalidItems[0].rawInput, 'garbage line');
+    assertNoSecretsInLogs(logs);
+    // 已申请记录落盘文件不含原始输入 / openid / share_key
+    const storePath = path.join(storeDir, accountId + '.json');
+    if (fs.existsSync(storePath)) {
+        const stored = fs.readFileSync(storePath, 'utf8');
+        assert.ok(!stored.includes(SECRET_OPENID));
+        assert.ok(!stored.includes(SECRET_SHARE_KEY));
+        assert.ok(!stored.includes('rawInput'));
+    }
+});
+
+test('失败保留原始信息：后台任务中 ApplyFriend 报错的条目带 rawInput', async () => {
+    const { mod, logs } = harness({ platform: 'wx', applyError: gameError(1001, '拒绝') });
+    const line = share('1234567890');
+    await mod.startManualAddFriendsJob({ text: line }, { delayMs: 0 });
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    const end = mod.getManualAddFriendsJobStatus();
+    assert.equal(end.results[0].ok, false);
+    assert.equal(end.results[0].rawInput, line);
+    assert.equal(end.results[0].errorCode, 1001);
+    assertNoSecretsInLogs(logs);
+});
+
+test('失败保留原始信息：预览的无效行带 rawInput，日志不含原始内容', async () => {
+    const { mod, logs } = harness({ platform: 'wx' });
+    const bad = 'bad?openid=' + SECRET_OPENID + '&share_key=' + SECRET_SHARE_KEY;
+    const res = await mod.previewManualAddFriends({ text: [share('1234567890'), bad, 'not a gid'].join('\n') });
+    assert.equal(res.invalidLines, 2);
+    assert.deepEqual(res.invalidItems.map(i => i.rawInput), [bad, 'not a gid']);
+    assertNoSecretsInLogs(logs);
+});

@@ -54,6 +54,20 @@ interface ManualAddItemResult {
     errorMessage?: string;
     skipped?: boolean;
     skipReason?: 'already_friend' | 'already_applied';
+    /**
+     * 仅失败条目（!ok && !skipped）：用户输入的原始行，只放在内存任务结果里回给当前用户自己的前端，
+     * 绝不写日志、绝不写入已申请记录等落盘文件。
+     */
+    rawInput?: string;
+    /** 仅 Enter 成功但回包没有 apply_key 时：回包中的非敏感状态摘要（不含昵称、openid、share_key、apply_key） */
+    enterInfo?: string;
+}
+
+interface InvalidItem {
+    maskedInput: string;
+    error: string;
+    /** 无效原始行，只回给当前用户前端展示，不写日志 */
+    rawInput?: string;
 }
 
 interface PendingItem {
@@ -187,9 +201,28 @@ function describeError(error: any): { error: string; errorCode?: number; errorMe
     const fallback = String(error?.message || error || '未知错误').trim() || '未知错误';
     return {
         error: raw || fallback,
+        // 完整保留服务器原始错误码与原始错误消息（没有单独的 errorMessage 时用异常消息兜底，不吞掉原文）
         ...(Number.isFinite(errorCode) && errorCode !== 0 ? { errorCode } : {}),
-        ...(raw ? { errorMessage: raw } : {}),
+        errorMessage: raw || fallback,
     };
+}
+
+/** 失败条目（!ok && !skipped）附上用户原始输入行；成功与跳过条目不带，减少内存占用。 */
+function withRawInput(result: ManualAddItemResult, parsed: ParsedLine): ManualAddItemResult {
+    if (result && result.ok !== true && !result.skipped && parsed && parsed.line) {
+        return { ...result, rawInput: parsed.line };
+    }
+    return result;
+}
+
+/** Enter 成功但没有 apply_key 时，提取回包中的非敏感状态：is_tourist、是否返回 basic、lands 数量。 */
+function describeEnterReply(reply: any): string {
+    const touristRaw = reply?.is_tourist ?? reply?.isTourist;
+    const isTourist = touristRaw === true || Number(touristRaw) === 1;
+    const hasBasic = !!(reply && typeof reply === 'object' && reply.basic);
+    const lands = reply?.lands;
+    const landsText = Array.isArray(lands) ? String(lands.length) : '未返回';
+    return 'Enter 回包：is_tourist=' + (isTourist ? 'true' : 'false') + '，basic=' + (hasBasic ? '有' : '无') + '，lands=' + landsText;
 }
 
 /** 回显给前端的输入：只保留 GID/uid，分享链接里的 openid、share_key 一律打码。 */
@@ -305,7 +338,7 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
         friendListChecked: false,
         pendingItems: [] as PendingItem[],
         skippedExistingGids: [] as number[],
-        invalidItems: [] as Array<{ maskedInput: string; error: string }>,
+        invalidItems: [] as InvalidItem[],
     };
     if (rawLines.length === 0) {
         return { ok: false, error: '请输入或导入至少一行 GID 或分享链接', ...base };
@@ -320,14 +353,14 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
     const pendingItems: PendingItem[] = [];
     const skippedExistingGids: number[] = [];
     const skippedAppliedGids: number[] = [];
-    const invalidItems: Array<{ maskedInput: string; error: string }> = [];
+    const invalidItems: InvalidItem[] = [];
     let validLines = 0;
     for (const parsed of items) {
         const choice = chooseMethod(parsed, mode, wx);
         const gidText = parsed.pureGid || parsed.uid;
         const gid = gidText ? Number(gidText) : 0;
         if (choice.error || gid <= 0) {
-            invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid' });
+            invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid', rawInput: parsed.line });
             continue;
         }
         validLines++;
@@ -405,8 +438,10 @@ async function enterAndApply(
     let enterOk = false;
     try {
         let applyKey = '';
+        let enterReply: any = null;
         try {
             const reply = await enter();
+            enterReply = reply;
             enterOk = true;
             applyKey = String(reply?.apply_key || reply?.applyKey || '').trim();
         } catch (error: any) {
@@ -421,6 +456,7 @@ async function enterAndApply(
                 applyKeyPrefix: '',
                 applySent: false,
                 error: missingKeyError,
+                enterInfo: describeEnterReply(enterReply),
             };
         }
 
@@ -571,7 +607,7 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
         }
         // 只在真正处理（发出请求或校验失败）的条目之间间隔 2 秒；跳过的已有好友 / 已申请过的条目不等待
         if (sentAny) await sleepFn(ITEM_DELAY_MS);
-        const itemResult = await processItem(parsed, mode, wx);
+        const itemResult = withRawInput(await processItem(parsed, mode, wx), parsed);
         rememberApplied(itemResult, options);
         results.push(itemResult);
         sentAny = true;
@@ -639,7 +675,7 @@ interface ManualAddJob {
     ignoreApplied: boolean;
     appliedBeforeCount: number;
     skippedAppliedGids: number[];
-    invalidItems: Array<{ maskedInput: string; error: string }>;
+    invalidItems: InvalidItem[];
 }
 
 interface JobOptions extends ManualAddOptions {
@@ -774,7 +810,7 @@ async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: bool
                 };
             }
             rememberApplied(result, options);
-            pushJobResult(job, result);
+            pushJobResult(job, withRawInput(result, item.parsed));
             job.processed++;
             if (result.skipped) job.skippedCount++;
             else if (result.ok) job.okCount++;
@@ -834,14 +870,14 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
         const pending: PendingJobItem[] = [];
         const skippedExistingGids: number[] = [];
         const skippedAppliedGids: number[] = [];
-        const invalidItems: Array<{ maskedInput: string; error: string }> = [];
+        const invalidItems: InvalidItem[] = [];
         let validLines = 0;
         for (const parsed of items) {
             const choice = chooseMethod(parsed, mode, wx);
             const gidText = parsed.pureGid || parsed.uid;
             const gid = gidText ? Number(gidText) : 0;
             if (choice.error || gid <= 0) {
-                invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid' });
+                invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid', rawInput: parsed.line });
                 continue;
             }
             validLines++;

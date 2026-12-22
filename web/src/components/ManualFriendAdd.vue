@@ -25,6 +25,16 @@ interface ItemResult {
   errorMessage?: string
   skipped?: boolean
   skipReason?: string
+  /** 仅失败条目：用户输入的原始行 */
+  rawInput?: string
+  /** Enter 成功但回包没有 apply_key 时的非敏感回包状态 */
+  enterInfo?: string
+}
+
+interface InvalidItem {
+  maskedInput: string
+  error: string
+  rawInput?: string
 }
 
 interface PendingItem {
@@ -53,7 +63,7 @@ interface PreviewData {
   appliedBeforeCount?: number
   skippedAppliedGids?: number[]
   appliedRecordCount?: number
-  invalidItems?: Array<{ maskedInput: string, error: string }>
+  invalidItems?: InvalidItem[]
   error?: string
 }
 
@@ -87,7 +97,7 @@ interface JobStatus {
   appliedBeforeCount?: number
   skippedAppliedGids?: number[]
   appliedRecordCount?: number
-  invalidItems?: Array<{ maskedInput: string, error: string }>
+  invalidItems?: InvalidItem[]
 }
 
 const props = defineProps<{ disabled?: boolean }>()
@@ -126,6 +136,7 @@ const job = ref<JobStatus | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let statusSeq = 0
 let exportCopiedTimer: ReturnType<typeof setTimeout> | null = null
+let failedCopiedTimer: ReturnType<typeof setTimeout> | null = null
 
 const lineCount = computed(() => text.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).length)
 const jobRunning = computed(() => !!job.value?.running)
@@ -220,6 +231,8 @@ onUnmounted(() => {
   stopPolling()
   if (exportCopiedTimer)
     clearTimeout(exportCopiedTimer)
+  if (failedCopiedTimer)
+    clearTimeout(failedCopiedTimer)
 })
 
 function methodLabel(method: string, inputType?: string) {
@@ -248,7 +261,99 @@ function detailText(r: ItemResult) {
     parts.push(r.errorMessage || r.error)
   if (!r.ok && r.errorCode)
     parts.push(['错误码', String(r.errorCode)].join(' '))
+  if (!r.ok && !r.skipped && r.enterInfo)
+    parts.push(r.enterInfo)
   return parts.join('，')
+}
+
+function isFailed(r: ItemResult) {
+  return !r.ok && !r.skipped
+}
+
+/** 失败条目的原始输入行：失败结果 + 无效行，按出现顺序去重 */
+const failedRawInputs = computed(() => {
+  const j = job.value
+  if (!j || !j.hasJob)
+    return [] as string[]
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (v?: string) => {
+    const line = typeof v === 'string' ? v.trim() : ''
+    if (line && !seen.has(line)) {
+      seen.add(line)
+      out.push(line)
+    }
+  }
+  for (const r of j.results || []) {
+    if (isFailed(r))
+      push(r.rawInput)
+  }
+  for (const it of j.invalidItems || [])
+    push(it.rawInput)
+  return out
+})
+
+const showFailedActions = computed(() => {
+  const j = job.value
+  if (!j || !j.hasJob || failedRawInputs.value.length === 0)
+    return false
+  return (j.failCount || 0) > 0 || (j.invalidLines || 0) > 0
+})
+
+const failedCopied = ref(false)
+
+async function copyTextToClipboard(value: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(value)
+    return true
+  }
+  catch {
+    // 非安全上下文（如 http 访问）没有 clipboard API，退回到隐藏文本框复制
+    const ta = document.createElement('textarea')
+    ta.value = value
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    let ok = false
+    try {
+      ok = document.execCommand('copy')
+    }
+    catch {
+      ok = false
+    }
+    document.body.removeChild(ta)
+    return ok
+  }
+}
+
+async function copyFailedRawInputs() {
+  const lines = failedRawInputs.value
+  if (lines.length === 0)
+    return
+  const ok = await copyTextToClipboard(lines.join('\n'))
+  failedCopied.value = ok
+  if (!ok)
+    errorText.value = '复制失败，请手动选中原始信息复制'
+  if (failedCopiedTimer)
+    clearTimeout(failedCopiedTimer)
+  if (ok) {
+    failedCopiedTimer = setTimeout(() => {
+      failedCopied.value = false
+      failedCopiedTimer = null
+    }, 2000)
+  }
+}
+
+/** 把失败条目的原始行填回输入框，便于核对或重试；不清空后台任务结果。 */
+function fillFailedRawInputs() {
+  const lines = failedRawInputs.value
+  if (lines.length === 0)
+    return
+  text.value = lines.join('\n')
+  importedFileName.value = ''
+  infoText.value = `已把 ${lines.length} 条失败的原始信息填回输入框，可核对后重新检测或发送`
 }
 
 function resultState(r: ItemResult) {
@@ -759,6 +864,7 @@ async function copyCommand(cmd: string) {
           <li v-for="(it, idx) in preview.invalidItems" :key="idx" class="is-error">
             <span class="manual-friend-add__gid">{{ it.maskedInput }}</span>
             <span class="manual-friend-add__detail">{{ it.error }}</span>
+            <code v-if="it.rawInput" class="manual-friend-add__raw" title="原始输入">{{ it.rawInput }}</code>
           </li>
         </ul>
       </details>
@@ -789,8 +895,18 @@ async function copyCommand(cmd: string) {
           <span class="manual-friend-add__method">{{ methodLabel(r.method, r.inputType) }}</span>
           <span>{{ resultState(r) }}</span>
           <span v-if="detailText(r)" class="manual-friend-add__detail">{{ detailText(r) }}</span>
+          <code v-if="isFailed(r) && r.rawInput" class="manual-friend-add__raw" title="原始输入">{{ r.rawInput }}</code>
         </li>
       </ul>
+      <div v-if="showFailedActions" class="manual-friend-add__failed-actions">
+        <button type="button" class="manual-friend-add__copy" @click="copyFailedRawInputs">
+          {{ failedCopied ? '已复制' : '复制失败原始信息' }}
+        </button>
+        <button type="button" class="manual-friend-add__copy" :disabled="jobRunning" @click="fillFailedRawInputs">
+          失败项填回输入框
+        </button>
+        <span class="manual-friend-add__detail">共 {{ failedRawInputs.length }} 条失败原始信息</span>
+      </div>
       <details v-if="job.skippedExistingGids && job.skippedExistingGids.length" class="manual-friend-add__pending">
         <summary>查看已是好友而跳过的 GID（{{ job.skippedExistingGids.length }}）</summary>
         <ul class="manual-friend-add__list">
@@ -815,6 +931,7 @@ async function copyCommand(cmd: string) {
           <li v-for="(it, idx) in job.invalidItems" :key="idx" class="is-error">
             <span class="manual-friend-add__gid">{{ it.maskedInput }}</span>
             <span class="manual-friend-add__detail">{{ it.error }}</span>
+            <code v-if="it.rawInput" class="manual-friend-add__raw" title="原始输入">{{ it.rawInput }}</code>
           </li>
         </ul>
       </details>
@@ -823,6 +940,46 @@ async function copyCommand(cmd: string) {
 </template>
 
 <style scoped>
+.manual-friend-add__raw {
+  flex: 1 1 100%;
+  display: block;
+  min-width: 0;
+  margin-top: 2px;
+  padding: 3px 8px;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #7f1d1d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  user-select: all;
+  cursor: text;
+}
+
+:global(.dark) .manual-friend-add__raw {
+  border-color: #7f1d1d;
+  background: #2a1215;
+  color: #fecaca;
+}
+
+.manual-friend-add__failed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.manual-friend-add__failed-actions .manual-friend-add__copy:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .manual-friend-add {
   border: 1px dashed var(--ui-border, #d1d5db);
   border-radius: 12px;
@@ -1018,7 +1175,6 @@ async function copyCommand(cmd: string) {
 :global(.dark) .is-skip {
   color: #fbbf24;
 }
-</style>
 
 .manual-friend-add__export-guide {
   margin: 8px 0;
@@ -1105,3 +1261,4 @@ async function copyCommand(cmd: string) {
   font-size: 12px;
   cursor: pointer;
 }
+</style>
