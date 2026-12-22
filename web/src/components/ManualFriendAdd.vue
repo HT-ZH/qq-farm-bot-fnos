@@ -491,7 +491,8 @@ const exportBundleUrl = gatewayPath('/downloads/qqfarm-export-macos-arm64.tar.gz
 const EXTRACT_CMD = 'tar -xzf ~/Downloads/qqfarm-export-macos-arm64.tar.gz -C ~ && chmod +x ~/qqfarm-export/qqfarm-export ~/qqfarm-export/export-qqfarm-groups.sh'
 const RUN_GROUPS_CMD = '~/qqfarm-export/export-qqfarm-groups.sh'
 const RUN_ARGS_CMD = '~/qqfarm-export/export-qqfarm-groups.sh "群名1" "群名2"'
-const RUN_OUT_CMD = 'OUT_FILE=~/Downloads/my-farm.txt sudo -E ~/qqfarm-export/export-qqfarm-groups.sh'
+const RUN_OUT_CMD = 'OUT_FILE=~/Downloads/my-farm.txt ~/qqfarm-export/export-qqfarm-groups.sh'
+const RUN_NOCACHE_CMD = '~/qqfarm-export/export-qqfarm-groups.sh -no-cache'
 
 const copiedCmd = ref('')
 
@@ -627,7 +628,14 @@ async function copyCommand(cmd: string) {
               </div>
             </li>
           </ul>
-          脚本会自动通过 <code>sudo -E</code> 提权（需要输入 Mac 登录密码）扫描微信内存，跨群按 <code>uid</code> 去重，默认输出到 <code>~/Downloads/qqfarm-share.txt</code>。如需自定义输出路径：
+          直接运行 <code>./export-qqfarm-groups.sh</code> 即可，不用每次手动输入 <code>sudo</code>。首次运行或微信密钥变化时，脚本会自动提权 <code>sudo</code>（需要输入 Mac 登录密码）扫描一次微信内存，并将密钥缓存到 <code>~/.qqfarm-export/keys-cache.json</code>（仅保存在本机，权限 <code>0600</code>）；之后再次运行会优先使用缓存的密钥直接解密导出，命中缓存时无需输入密码。导出结果跨群按 <code>uid</code> 去重，默认输出到 <code>~/Downloads/qqfarm-share.txt</code>。如需强制重新扫描内存，可加 <code>-no-cache</code>：
+          <div class="manual-friend-add__cmd">
+            <code>{{ RUN_NOCACHE_CMD }}</code>
+            <button type="button" class="manual-friend-add__copy" @click="copyCommand(RUN_NOCACHE_CMD)">
+              {{ copiedCmd === RUN_NOCACHE_CMD ? '已复制' : '复制' }}
+            </button>
+          </div>
+          如需自定义输出路径：
           <div class="manual-friend-add__cmd">
             <code>{{ RUN_OUT_CMD }}</code>
             <button type="button" class="manual-friend-add__copy" @click="copyCommand(RUN_OUT_CMD)">
