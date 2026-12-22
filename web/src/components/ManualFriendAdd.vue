@@ -93,12 +93,7 @@ interface JobStatus {
 const props = defineProps<{ disabled?: boolean }>()
 
 const accountStore = useAccountStore()
-const { currentAccountId, currentAccount } = storeToRefs(accountStore)
-
-const isWxAccount = computed(() => {
-  const platform = String(currentAccount.value?.platform || 'qq').toLowerCase()
-  return platform === 'wx' || platform === 'wechat'
-})
+const { currentAccountId } = storeToRefs(accountStore)
 
 const MAX_LINES = 5000
 const POLL_INTERVAL_MS = 2000
@@ -227,8 +222,8 @@ onUnmounted(() => {
     clearTimeout(exportCopiedTimer)
 })
 
-function methodLabel(method: string) {
-  if (method === 'ReportArkClick')
+function methodLabel(method: string, inputType?: string) {
+  if (method === 'ReportArkClick' || (method === 'ApplyFriend' && inputType === 'share_link'))
     return '分享链接'
   if (method === 'ApplyFriend')
     return '按 GID 申请'
@@ -544,9 +539,7 @@ async function copyCommand(cmd: string) {
     <p class="manual-friend-add__hint">
       在当前已登录账号上直接发送好友申请，不需要重新登录。可直接导入微信群导出的 .txt，或每行粘贴一条：微信分享参数
       <code>?uid=…&amp;openid=…</code> 或纯数字 GID。开始发送时后端会自动去重，并过滤当前账号已是好友的 GID，然后逐条发送，多条之间间隔 2 秒。
-      <template v-if="!isWxAccount">
-        当前是 QQ 账号，分享链接会自动改用其中的 uid 按 GID 申请。
-      </template>
+      分享链接会携带 <code>share_key</code> 以分享方式进入对方农场，取得加好友凭证后发送好友申请，微信和 QQ 账号都可用。
     </p>
     <p class="manual-friend-add__hint manual-friend-add__bg-hint">
       任务在后台异步执行，关闭页面或切换菜单不会中断，随时回来可查看进度或停止。
@@ -655,7 +648,7 @@ async function copyCommand(cmd: string) {
         方式
         <select v-model="mode" :disabled="previewing || starting || props.disabled">
           <option value="auto">自动识别</option>
-          <option value="share_link">分享链接 (ReportArkClick)</option>
+          <option value="share_link">分享链接 (share_key + ApplyFriend)</option>
           <option value="gid">按 GID 申请 (ApplyFriend)</option>
         </select>
       </label>
@@ -738,7 +731,7 @@ async function copyCommand(cmd: string) {
         <ul class="manual-friend-add__list">
           <li v-for="(it, idx) in preview.pendingItems" :key="idx">
             <span class="manual-friend-add__gid">{{ it.gid }}</span>
-            <span class="manual-friend-add__method">{{ methodLabel(it.method) }}</span>
+            <span class="manual-friend-add__method">{{ methodLabel(it.method, it.inputType) }}</span>
             <span class="manual-friend-add__detail">{{ it.maskedInput }}</span>
           </li>
         </ul>
@@ -785,7 +778,7 @@ async function copyCommand(cmd: string) {
       <ul v-if="job.results.length" class="manual-friend-add__list">
         <li v-for="(r, idx) in job.results" :key="idx" :class="r.skipped ? 'is-skip' : (r.ok ? 'is-ok' : 'is-error')">
           <span class="manual-friend-add__gid">{{ r.gid || r.input }}</span>
-          <span class="manual-friend-add__method">{{ methodLabel(r.method) }}</span>
+          <span class="manual-friend-add__method">{{ methodLabel(r.method, r.inputType) }}</span>
           <span>{{ resultState(r) }}</span>
           <span v-if="detailText(r)" class="manual-friend-add__detail">{{ detailText(r) }}</span>
         </li>

@@ -1,4 +1,4 @@
-// 在线手动加好友：解析、去重、ReportArkClick / ApplyFriend / auto、非微信拒绝、Enter 失败、批量上限
+// 在线手动加好友：解析、去重、分享链接 Enter(reason=5, share_key) → ApplyFriend → Leave / 按 GID / auto、Enter 失败、批量上限
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -45,8 +45,8 @@ function harness({ platform = 'wx', enter, applyError, arkError, friends = [], f
             if (friendsError) throw friendsError;
             return { game_friends: friends.map(gid => ({ gid, name: 'f' + gid })), ...(friendsPartial ? { partial: true } : {}) };
         },
-        enterFriendFarm: async (gid) => {
-            calls.push({ method: 'Enter', gid });
+        enterFriendFarm: async (gid, opts) => {
+            calls.push({ method: 'Enter', gid, ...(opts && typeof opts === 'object' ? { opts } : {}) });
             if (enter) return enter(gid);
             return { apply_key: `abcdef0123456789:${gid}` };
         },
@@ -83,7 +83,17 @@ test('proto：ApplyFriend 与 EnterReply.apply_key 字段存在', () => {
     const vroot = new protobuf.Root();
     vroot.resolvePath = (_o, t) => path.join(protoDir, path.basename(t));
     vroot.loadSync(path.join(protoDir, 'visitpb.proto'), { keepCase: true });
-    assert.equal(vroot.lookupType('gamepb.visitpb.EnterReply').fields.apply_key.id, 10);
+    const enterReply = vroot.lookupType('gamepb.visitpb.EnterReply');
+    assert.equal(enterReply.fields.apply_key.id, 10);
+    assert.equal(enterReply.fields.is_tourist.id, 9);
+    const enterReq = vroot.lookupType('gamepb.visitpb.EnterRequest').fields;
+    assert.equal(enterReq.host_gid.id, 1);
+    assert.equal(enterReq.reason.id, 2);
+    assert.equal(enterReq.host_type.id, 3);
+    assert.equal(enterReq.share_id.id, 4);
+    assert.equal(enterReq.share_open_id.id, 5);
+    assert.equal(enterReq.share_cfg_id.id, 6);
+    assert.equal(enterReq.share_key.id, 7);
 });
 
 test('解析：? 开头、纯 query、完整 URL、&amp; 转义、纯 GID', () => {
@@ -91,6 +101,7 @@ test('解析：? 开头、纯 query、完整 URL、&amp; 转义、纯 GID', () =
     const a = mod.parseLine(share('1234567890'));
     assert.equal(a.uid, '1234567890');
     assert.equal(a.openid, 'test_openid_1234567890123456');
+    assert.equal(a.shareKey, '0123456789abcdef0123456789abcdef');
     assert.equal(a.shareSource, '1');
     assert.equal(mod.parseLine(share('1234567890').slice(1)).uid, '1234567890');
     const url = mod.parseLine(`https://example.invalid/page?uid=1234567890&amp;openid=test_openid_1234567890123456&amp;share_source=1`);
@@ -117,48 +128,97 @@ test('回显输入会打码 openid / share_key', () => {
     assert.ok(s.includes('uid=1234567890'));
 });
 
-test('share_link：微信账号逐条发送 ReportArkClick，多条之间间隔 2 秒', async () => {
+test('share_link：Enter(reason=5, host_type=0, share_key) → ApplyFriend(apply_key 原样) → Leave，不调用 ReportArkClick', async () => {
     const { mod, calls, sleeps, logs } = harness({ platform: 'wx' });
     const res = await mod.manualAddFriends({ text: `${share('1234567890')}\n${share('2345678901')}`, mode: 'share_link' });
     assert.equal(res.okCount, 2);
     assert.equal(res.failCount, 0);
-    const ark = calls.filter(c => c.method === 'ReportArkClick');
-    assert.equal(ark.length, 2);
-    assert.deepEqual(ark[0], { method: 'ReportArkClick', uid: '1234567890', openid: 'test_openid_1234567890123456', shareSource: '1' });
+    assert.ok(!calls.some(c => c.method === 'ReportArkClick'));
+    assert.deepEqual(calls.map(c => c.method).filter(m => m !== 'GetAllFriends'), ['Enter', 'ApplyFriend', 'Leave', 'Enter', 'ApplyFriend', 'Leave']);
+    const enters = calls.filter(c => c.method === 'Enter');
+    assert.equal(enters[0].gid, 1234567890);
+    assert.deepEqual(enters[0].opts, { reason: 5, hostType: 0, shareKey: '0123456789abcdef0123456789abcdef' });
+    const apply = calls.filter(c => c.method === 'ApplyFriend');
+    assert.equal(apply[0].service, 'gamepb.friendpb.FriendService');
+    assert.deepEqual(apply[0].req, { friend_gid: 1234567890, apply_key: 'abcdef0123456789:1234567890', source: 0 });
     assert.deepEqual(sleeps, [2000]);
-    assert.equal(res.results[0].method, 'ReportArkClick');
+    assert.equal(res.results[0].method, 'ApplyFriend');
     assert.equal(res.results[0].inputType, 'share_link');
+    assert.equal(res.results[0].enterOk, true);
+    assert.equal(res.results[0].applySent, true);
     const logText = JSON.stringify(logs);
     assert.ok(!logText.includes('test_openid'));
     assert.ok(!logText.includes('0123456789abcdef'));
     assert.ok(!JSON.stringify(res).includes('test_openid'));
+    assert.ok(!JSON.stringify(res).includes('0123456789abcdef'));
 });
 
-test('share_link：非微信账号明确报错且不发请求', async () => {
+test('share_link：QQ 账号同样走 Enter(reason=5, share_key) → ApplyFriend', async () => {
     const { mod, calls } = harness({ platform: 'qq' });
     const res = await mod.manualAddFriends({ text: share('1234567890'), mode: 'share_link' });
-    assert.equal(res.failCount, 1);
-    assert.match(res.results[0].error, /仅微信/);
-    assert.equal(calls.filter(c => c.method !== 'GetAllFriends').length, 0);
+    assert.equal(res.failCount, 0);
+    assert.equal(res.okCount, 1);
+    assert.ok(!calls.some(c => c.method === 'ReportArkClick'));
+    assert.deepEqual(calls.find(c => c.method === 'Enter').opts, { reason: 5, hostType: 0, shareKey: '0123456789abcdef0123456789abcdef' });
+    assert.ok(calls.some(c => c.method === 'ApplyFriend'));
 });
 
-test('share_link：服务器报错时回显原始错误码', async () => {
-    const { mod } = harness({ platform: 'wx', arkError: gameError(100001, '已申请') });
+test('share_link：ApplyFriend 被服务器拒绝时回显原始错误码，并且仍然 Leave', async () => {
+    const { mod, calls } = harness({ platform: 'wx', applyError: gameError(100001, '已申请') });
     const res = await mod.manualAddFriends({ text: share('1234567890'), mode: 'share_link' });
     assert.equal(res.results[0].ok, false);
     assert.equal(res.results[0].errorCode, 100001);
     assert.equal(res.results[0].errorMessage, '已申请');
+    assert.deepEqual(calls.map(c => c.method).filter(m => m !== 'GetAllFriends'), ['Enter', 'ApplyFriend', 'Leave']);
 });
 
-test('gid：Enter → 取 apply_key → Leave → ApplyFriend，纯 GID 或分享链接里的 uid 都可以', async () => {
+test('share_link：Enter 成功但没有 apply_key 时不拼造凭证、不发 ApplyFriend，并 Leave', async () => {
+    const { mod, calls } = harness({ platform: 'wx', enter: () => ({ is_tourist: 1 }) });
+    const res = await mod.manualAddFriends({ text: share('1234567890'), mode: 'share_link' });
+    const r = res.results[0];
+    assert.equal(r.ok, false);
+    assert.equal(r.enterOk, true);
+    assert.equal(r.applySent, false);
+    assert.match(r.error, /apply_key/);
+    assert.ok(!calls.some(c => c.method === 'ApplyFriend'));
+    assert.ok(calls.some(c => c.method === 'Leave'));
+});
+
+test('share_link：Enter 失败返回服务器原始错误，不发 ApplyFriend，也不 Leave', async () => {
+    const { mod, calls } = harness({ platform: 'wx', enter: () => { throw gameError(100200, '分享已失效'); } });
+    const res = await mod.manualAddFriends({ text: share('1234567890'), mode: 'share_link' });
+    const r = res.results[0];
+    assert.equal(r.ok, false);
+    assert.equal(r.enterOk, false);
+    assert.equal(r.errorCode, 100200);
+    assert.equal(r.errorMessage, '分享已失效');
+    assert.ok(!calls.some(c => c.method === 'ApplyFriend' || c.method === 'Leave'));
+});
+
+test('share_link：Leave 失败不影响申请成功', async () => {
+    const h = harness({ platform: 'wx' });
+    // 直接让 mock 的 Leave 抛错
+    const apiId = require.resolve('../dist/services/friend/api');
+    require.cache[apiId].exports.leaveFriendFarm = async (gid) => { h.calls.push({ method: 'Leave', gid }); throw new Error('leave failed'); };
+    const id = require.resolve('../dist/services/friend/manual-friend-add');
+    delete require.cache[id];
+    const mod = require(id);
+    const res = await mod.manualAddFriends({ text: share('1234567890'), mode: 'share_link' }, { accountId: 'test-account', storeDir: h.storeDir });
+    assert.equal(res.okCount, 1);
+    assert.ok(h.calls.some(c => c.method === 'Leave'));
+});
+
+test('gid：Enter → 取 apply_key → ApplyFriend → Leave，纯 GID 或分享链接里的 uid 都可以', async () => {
     const { mod, calls } = harness({ platform: 'qq' });
     const res = await mod.manualAddFriends({ lines: ['1234567890', share('2345678901')], mode: 'gid' });
     assert.equal(res.okCount, 2);
-    assert.deepEqual(calls.map(c => c.method).filter(m => m !== 'GetAllFriends'), ['Enter', 'Leave', 'ApplyFriend', 'Enter', 'Leave', 'ApplyFriend']);
+    assert.deepEqual(calls.map(c => c.method).filter(m => m !== 'GetAllFriends'), ['Enter', 'ApplyFriend', 'Leave', 'Enter', 'ApplyFriend', 'Leave']);
     const apply = calls.filter(c => c.method === 'ApplyFriend');
     assert.equal(apply[0].service, 'gamepb.friendpb.FriendService');
     assert.deepEqual(apply[0].req, { friend_gid: 1234567890, apply_key: 'abcdef0123456789:1234567890', source: 0 });
     assert.equal(apply[1].req.friend_gid, 2345678901);
+    // gid 模式不带分享参数，保持默认进入方式
+    assert.ok(calls.filter(c => c.method === 'Enter').every(c => c.opts === undefined));
     assert.equal(res.results[0].enterOk, true);
     assert.equal(res.results[0].applyKeyPrefix, 'abcdef01');
     assert.equal(res.results[0].applySent, true);
@@ -195,23 +255,31 @@ test('gid：ApplyFriend 被服务器拒绝时回显错误码', async () => {
     assert.equal(res.results[0].errorCode, 100300);
 });
 
-test('auto：微信分享链接走 ReportArkClick；纯 GID 走 ApplyFriend；非微信分享链接取 uid 走 ApplyFriend', async () => {
-    let h = harness({ platform: 'wx' });
-    let res = await h.mod.manualAddFriends({ text: `${share('1234567890')}\n2345678901` });
-    assert.equal(res.mode, 'auto');
-    assert.deepEqual(res.results.map(r => r.method), ['ReportArkClick', 'ApplyFriend']);
+test('auto：分享链接走 Enter(reason=5, share_key) + ApplyFriend；纯 GID 走默认 Enter + ApplyFriend；微信 / QQ 一致', async () => {
+    for (const platform of ['wx', 'qq']) {
+        let h = harness({ platform });
+        let res = await h.mod.manualAddFriends({ text: `${share('1234567890')}\n2345678901` });
+        assert.equal(res.mode, 'auto');
+        assert.deepEqual(res.results.map(r => r.method), ['ApplyFriend', 'ApplyFriend']);
+        assert.deepEqual(res.results.map(r => r.inputType), ['share_link', 'gid']);
+        assert.ok(!h.calls.some(c => c.method === 'ReportArkClick'));
+        const enters = h.calls.filter(c => c.method === 'Enter');
+        assert.deepEqual(enters.map(c => c.gid), [1234567890, 2345678901]);
+        assert.deepEqual(enters[0].opts, { reason: 5, hostType: 0, shareKey: '0123456789abcdef0123456789abcdef' });
+        assert.equal(enters[1].opts, undefined);
 
-    h = harness({ platform: 'qq' });
-    res = await h.mod.manualAddFriends({ text: share('1234567890') });
-    assert.equal(res.results[0].method, 'ApplyFriend');
-    assert.equal(res.results[0].ok, true);
-    assert.ok(h.calls.some(c => c.method === 'Enter' && c.gid === 1234567890));
+        h = harness({ platform });
+        res = await h.mod.manualAddFriends({ text: 'hello world' });
+        assert.equal(res.results[0].ok, false);
+        assert.equal(res.results[0].method, '');
+        assert.equal(h.calls.filter(c => c.method !== 'GetAllFriends').length, 0);
+    }
 
-    h = harness({ platform: 'wx' });
-    res = await h.mod.manualAddFriends({ text: 'hello world' });
-    assert.equal(res.results[0].ok, false);
-    assert.equal(res.results[0].method, '');
-    assert.equal(h.calls.filter(c => c.method !== 'GetAllFriends').length, 0);
+    // 只有 uid + share_key、没有 openid 的分享链接也按分享链接处理
+    const h = harness({ platform: 'wx' });
+    const res = await h.mod.manualAddFriends({ text: '?uid=1234567890&share_key=0123456789abcdef0123456789abcdef' });
+    assert.equal(res.results[0].inputType, 'share_link');
+    assert.equal(h.calls.find(c => c.method === 'Enter').opts.shareKey, '0123456789abcdef0123456789abcdef');
 });
 
 test('批量上限：超过 50 行直接拒绝；空输入报错；重复行去重', async () => {
@@ -256,7 +324,7 @@ test('预览：解析、去重、无效行、过滤已是好友，返回准确�
     assert.deepEqual(res.skippedExistingGids, [2345678901, 3456789012]);
     assert.deepEqual(res.pendingItems.map(i => i.gid), [1234567890, 4567890123]);
     assert.equal(res.pendingItems[0].raw, share('1234567890'));
-    assert.equal(res.pendingItems[0].method, 'ReportArkClick');
+    assert.equal(res.pendingItems[0].method, 'ApplyFriend');
     assert.equal(res.pendingItems[0].inputType, 'share_link');
     assert.equal(res.pendingItems[1].raw, '4567890123');
     assert.equal(res.pendingItems[1].method, 'ApplyFriend');
@@ -300,7 +368,7 @@ test('预览：最多 5000 行，超过 5000 行拒绝；空输入报错', async
     assert.equal(calls.filter(c => c.method !== 'GetAllFriends').length, 0);
 });
 
-test('发送：已是好友的条目跳过，不调用 ReportArkClick / ApplyFriend，跳过的条目不间隔 2 秒', async () => {
+test('发送：已是好友的条目跳过，不调用 Enter / ApplyFriend，跳过的条目不间隔 2 秒', async () => {
     const { mod, calls, sleeps, logs } = harness({ platform: 'wx', friends: [2345678901, 3456789012] });
     const res = await mod.manualAddFriends({
         text: [share('2345678901'), share('1234567890'), '3456789012', share('4567890123')].join('\n'),
@@ -314,8 +382,8 @@ test('发送：已是好友的条目跳过，不调用 ReportArkClick / ApplyFri
     assert.equal(res.results[0].ok, true);
     assert.equal(res.results[0].skipReason, 'already_friend');
     assert.ok(!res.results[0].input.includes('test_openid'));
-    assert.deepEqual(calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890', '4567890123']);
-    assert.ok(!calls.some(c => c.method === 'Enter'));
+    assert.deepEqual(calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid), [1234567890, 4567890123]);
+    assert.ok(!calls.some(c => c.method === 'ReportArkClick'));
     // 两次实际发送之间只等一次 2 秒
     assert.deepEqual(sleeps, [2000]);
     const logText = JSON.stringify(logs);
@@ -339,7 +407,7 @@ test('发送：全部已是好友时只返回跳过结果', async () => {
     assert.equal(res.skippedCount, 1);
     assert.equal(res.okCount, 0);
     assert.deepEqual(sleeps, []);
-    assert.ok(!calls.some(c => c.method === 'ReportArkClick' || c.method === 'Enter'));
+    assert.ok(!calls.some(c => c.method === 'ApplyFriend' || c.method === 'Enter'));
 });
 
 const tick = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms));
@@ -370,7 +438,7 @@ test('后台任务：start 立即返回 running，条目在后台异步执行并
     assert.equal(started.processed, 0);
     assert.ok(started.jobId);
     // 返回时后台尚未全部完成
-    assert.ok(calls.filter(c => c.method === 'ReportArkClick' || c.method === 'Enter').length < 3);
+    assert.ok(calls.filter(c => c.method === 'Enter').length < 3);
 
     // 运行中查询状态
     const mid = mod.getManualAddFriendsJobStatus();
@@ -386,8 +454,8 @@ test('后台任务：start 立即返回 running，条目在后台异步执行并
     assert.equal(end.failCount, 0);
     assert.equal(end.results.length, 3);
     assert.ok(end.finishedAt >= end.startedAt);
-    assert.deepEqual(calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890', '2345678901']);
-    assert.deepEqual(calls.filter(c => c.method === 'Enter').map(c => c.gid), [3456789012]);
+    assert.deepEqual(calls.filter(c => c.method === 'Enter').map(c => c.gid), [1234567890, 2345678901, 3456789012]);
+    assert.ok(!calls.some(c => c.method === 'ReportArkClick'));
     const logText = JSON.stringify(logs);
     assert.ok(!logText.includes('test_openid'));
     assert.ok(!logText.includes('0123456789abcdef'));
@@ -438,7 +506,7 @@ test('后台任务：stop 停止剩余条目（stopped=true, running=false），
     assert.equal(end.done, true);
     assert.equal(end.running, false);
     assert.ok(end.processed >= 1 && end.processed < 5);
-    assert.equal(calls.filter(c => c.method === 'ReportArkClick').length, end.processed);
+    assert.equal(calls.filter(c => c.method === 'ApplyFriend').length, end.processed);
     // 未运行时停止安全返回当前快照
     const again = mod.stopManualAddFriendsJob();
     assert.equal(again.stopped, true);
@@ -454,7 +522,7 @@ test('后台任务：启动前过滤已是好友；好友列表失败或 partial
     assert.equal(res.total, 1);
     assert.deepEqual(res.skippedExistingGids, [2345678901]);
     assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
-    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890']);
+    assert.deepEqual(h.calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid), [1234567890]);
 
     for (const opts of [{ friendsError: new Error('timeout') }, { friends: [1], friendsPartial: true }]) {
         h = harness(opts);
@@ -464,7 +532,7 @@ test('后台任务：启动前过滤已是好友；好友列表失败或 partial
         assert.match(res.error, /未启动/);
         assert.equal(res.job.hasJob, false);
         await tick(30);
-        assert.ok(!h.calls.some(c => c.method === 'ReportArkClick' || c.method === 'Enter'));
+        assert.ok(!h.calls.some(c => c.method === 'ApplyFriend' || c.method === 'Enter'));
     }
 });
 
@@ -489,7 +557,7 @@ test('后台任务：没有待发送条目时立即完成（done=true, running=f
 });
 
 test('后台任务：单条异常记录为失败，不影响后续条目', async () => {
-    const { mod } = harness({ platform: 'wx', arkError: gameError(1001, '拒绝') });
+    const { mod } = harness({ platform: 'wx', applyError: gameError(1001, '拒绝') });
     const res = await mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901')].join('\n') }, { delayMs: 0 });
     assert.equal(res.running, true);
     assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
@@ -514,7 +582,7 @@ test('已申请记录：成功发送后立即落盘，只保存 gid / appliedAt 
     assert.equal(doc.version, 1);
     assert.ok(Number(doc.updatedAt) > 0);
     assert.deepEqual(Object.keys(doc.records).sort(), ['1234567890', '2345678901']);
-    assert.equal(doc.records['1234567890'].method, 'ReportArkClick');
+    assert.equal(doc.records['1234567890'].method, 'ApplyFriend');
     assert.equal(doc.records['2345678901'].method, 'ApplyFriend');
     assert.ok(Number(doc.records['1234567890'].appliedAt) > 0);
     assert.deepEqual(Object.keys(doc).sort(), ['records', 'updatedAt', 'version']);
@@ -534,7 +602,7 @@ test('已申请记录：后台任务成功发送也落盘；失败的发送不�
     assert.equal(h.mod.getManualAddFriendsJobStatus().okCount, 1);
     assert.deepEqual([...h.store.loadAppliedGids('test-account', { storeDir: h.storeDir })], [1234567890]);
 
-    h = harness({ platform: 'wx', arkError: gameError(1001, '拒绝'), enter: () => { throw gameError(1002, '无法进入'); } });
+    h = harness({ platform: 'wx', enter: () => { throw gameError(1002, '无法进入'); } });
     const res = await h.mod.manualAddFriends({ text: [share('1234567890'), '2345678901'].join('\n') });
     assert.equal(res.failCount, 2);
     assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 0);
@@ -572,7 +640,7 @@ test('忽略已申请过：默认开启时，预览与后台启动都跳过之�
     assert.equal(st.total, 1);
     assert.equal(st.skippedCount, 1);
     assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
-    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['2345678901']);
+    assert.deepEqual(h.calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid), [2345678901]);
 
     // 同步发送接口同样跳过
     h.calls.length = 0;
@@ -604,7 +672,7 @@ test('忽略已申请过：ignoreApplied=false 时包含并重新发送之前申
     assert.equal(st.total, 2);
     assert.equal(st.existingFriendCount, 1);
     assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
-    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid).sort(), ['1234567890', '2345678901']);
+    assert.deepEqual(h.calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid).sort(), [1234567890, 2345678901]);
 
     h.calls.length = 0;
     const res = await h.mod.manualAddFriends({ text, ignoreApplied: false });
@@ -629,7 +697,7 @@ test('清空记录：clearAppliedGids / clearManualAddAppliedHistory 清空持�
     h.calls.length = 0;
     const res = await h.mod.manualAddFriends({ text: share('1234567890') });
     assert.equal(res.okCount, 1);
-    assert.equal(h.calls.filter(c => c.method === 'ReportArkClick').length, 1);
+    assert.equal(h.calls.filter(c => c.method === 'ApplyFriend').length, 1);
     assert.equal(h.store.clearAppliedGids('test-account', { storeDir: h.storeDir }), 1);
     assert.equal(h.store.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 0);
 });
@@ -652,7 +720,7 @@ test('账号隔离：账号 A 申请过的 GID 不会让账号 B 跳过，记录
     assert.equal(stB.appliedBeforeCount, 0);
     assert.equal(stB.total, 1);
     assert.ok(await waitFor(() => b.mod.getManualAddFriendsJobStatus().done));
-    assert.deepEqual(b.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890']);
+    assert.deepEqual(b.calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid), [1234567890]);
     assert.deepEqual(fs.readdirSync(dir).sort(), ['account-A.json', 'account-B.json']);
 
     // A 仍然跳过自己申请过的 GID；清空 B 不影响 A
@@ -674,4 +742,46 @@ test('账号隔离：账号 A 申请过的 GID 不会让账号 B 跳过，记录
         if (prev === undefined) delete process.env.FARM_ACCOUNT_ID;
         else process.env.FARM_ACCOUNT_ID = prev;
     }
+});
+
+// ===== enterFriendFarm 编码：分享参数写入 EnterRequest，普通进入保持原样 =====
+
+test('enterFriendFarm：带 shareKey 时编码 host_gid / reason=5 / host_type=0 / share_key；普通调用只带 host_gid / reason', async () => {
+    const vroot = new protobuf.Root();
+    vroot.resolvePath = (_o, t) => path.join(protoDir, path.basename(t));
+    vroot.loadSync(path.join(protoDir, 'visitpb.proto'), { keepCase: true });
+    const EnterRequest = vroot.lookupType('gamepb.visitpb.EnterRequest');
+    const EnterReply = vroot.lookupType('gamepb.visitpb.EnterReply');
+
+    const sent = [];
+    const mock = (name, exports) => { const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports }; };
+    const apiId = require.resolve('../dist/services/friend/api');
+    delete require.cache[apiId];
+    mock('../dist/utils/proto', { types: { VisitEnterRequest: EnterRequest, VisitEnterReply: EnterReply } });
+    mock('../dist/utils/network', {
+        networkEvents: { on: () => {}, emit: () => {} },
+        sendMsgAsync: async (service, method, bytes, opts) => {
+            sent.push({ service, method, opts, req: EnterRequest.toObject(EnterRequest.decode(bytes), { longs: Number }) });
+            const reply = EnterReply.create({ is_tourist: 1, apply_key: 'ff00:1234567890' });
+            return { body: Buffer.from(EnterReply.encode(reply).finish()) };
+        },
+    });
+    mock('../dist/services/friend/pet-cache', { recordFriendDogFromEnterReply: () => {} });
+    const api = require(apiId);
+
+    const reply = await api.enterFriendFarm(1234567890, { reason: 5, hostType: 0, shareKey: '0123456789abcdef0123456789abcdef' });
+    assert.equal(sent[0].service, 'gamepb.visitpb.VisitService');
+    assert.equal(sent[0].method, 'Enter');
+    assert.deepEqual(sent[0].req, { host_gid: 1234567890, reason: 5, host_type: 0, share_key: '0123456789abcdef0123456789abcdef' });
+    assert.equal(reply.apply_key, 'ff00:1234567890');
+    assert.equal(reply.is_tourist, 1);
+
+    // 已有调用方式不变：默认 reason=2，不带 host_type / share_key
+    await api.enterFriendFarm(222);
+    assert.deepEqual(sent[1].req, { host_gid: 222, reason: 2 });
+    assert.equal(sent[1].opts.priority, 'normal');
+    // 放兔子：第三个参数 reason=5，优先级 low
+    await api.enterFriendFarm(333, 'low', 5);
+    assert.deepEqual(sent[2].req, { host_gid: 333, reason: 5 });
+    assert.equal(sent[2].opts.priority, 'low');
 });

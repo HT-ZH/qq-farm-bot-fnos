@@ -2,14 +2,21 @@ export {};
 /**
  * 在线手动加好友：在已登录的账号上直接触发，不需要重启或重新登录。
  *
+ * 真实客户端点击分享卡片加好友的抓包链路（不调用 ReportArkClick）：
+ *   1. VisitService.Enter：host_gid=uid、reason=5、host_type=0、share_key=链接里的 share_key；
+ *   2. EnterReply 返回 apply_key（field 10，形如 <64hex>:<uid>）；
+ *   3. FriendService.ApplyFriend：friend_gid=uid、apply_key=上一步原样、source=0；
+ *   4. 之后再 VisitService.Leave（放在 finally 里，Leave 失败不影响结果）。
+ *
  * 两种方式：
- * - share_link：微信分享链接（?uid=...&openid=...&share_source=...&doc_id=...），
- *   调 UserService.ReportArkClick，模拟已登录状态下点击分享链接。仅微信账号可用。
- * - gid：按 GID 申请。VisitService.Enter 进入对方农场，读取 EnterReply.apply_key（field 10），
- *   VisitService.Leave 离开，再用 friend_gid + apply_key 调 FriendService.ApplyFriend。
+ * - share_link：分享链接，按上面的链路带 share_key 以 reason=5 进入。微信 / QQ 账号都可用。
+ * - gid：按 GID 申请。VisitService.Enter（默认 reason=2）进入对方农场，读取 EnterReply.apply_key，
+ *   再用 friend_gid + apply_key 调 FriendService.ApplyFriend，最后 Leave。
  *   Enter 失败或没有凭证时返回服务器原始错误，不拼造凭证，也不发送 ApplyFriend。
- * - auto（默认）：一行里同时有 uid 和 openid 且当前是微信账号时走 share_link，
+ * - auto（默认）：分享链接（有 uid 且带 share_key 或 openid）走 share_link，
  *   否则只要有正整数 GID / uid 就走 gid。
+ *
+ * 隐私：share_key、openid 只在请求里使用，不写日志、不回显、不写入已申请记录。
  */
 
 const { CONFIG } = require('../../config/config');
@@ -17,17 +24,17 @@ const { sendMsgAsync } = require('../../utils/network');
 const { types } = require('../../utils/proto');
 const { toLong, log, sleep } = require('../../utils/utils');
 const { enterFriendFarm, leaveFriendFarm, getAllFriends } = require('./api');
-const { sendReportArkClick } = require('../invite');
 const appliedStore = require('./manual-friend-applied');
 
 type ManualAddMode = 'auto' | 'share_link' | 'gid';
-type ItemMethod = 'ReportArkClick' | 'ApplyFriend' | '';
+type ItemMethod = 'ApplyFriend' | '';
 type InputType = 'share_link' | 'gid' | 'unknown';
 
 interface ParsedLine {
     line: string;
     uid: string;
     openid: string;
+    shareKey: string;
     shareSource: string;
     hasQuery: boolean;
     pureGid: string;
@@ -129,6 +136,7 @@ function parseLine(line: string): ParsedLine {
         line: trimmed,
         uid: /^\d{1,18}$/.test(uidRaw) && Number(uidRaw) > 0 ? String(Number(uidRaw)) : '',
         openid: String(params.get('openid') || '').trim(),
+        shareKey: String(params.get('share_key') || '').trim(),
         shareSource: String(params.get('share_source') || '').trim(),
         hasQuery: !isPure && /(^|&)(uid|openid)=/i.test(query),
         pureGid: isPure && Number(trimmed) > 0 ? String(Number(trimmed)) : '',
@@ -155,21 +163,22 @@ function parseAndDedupe(input: unknown): ParsedLine[] {
     return out;
 }
 
-function chooseMethod(parsed: ParsedLine, mode: ManualAddMode, wx: boolean): { method: ItemMethod; inputType: InputType; error?: string } {
-    const isShare = !!parsed.uid && !!parsed.openid;
+function chooseMethod(parsed: ParsedLine, mode: ManualAddMode, _wx: boolean): { method: ItemMethod; inputType: InputType; error?: string } {
+    // 分享链接：有 uid，且带 share_key 或 openid（导出的群分享链接两者都有）
+    const isShare = !!parsed.uid && (!!parsed.shareKey || !!parsed.openid);
     const inputType: InputType = parsed.hasQuery ? 'share_link' : (parsed.pureGid ? 'gid' : 'unknown');
     if (mode === 'share_link') {
-        if (!wx) return { method: '', inputType, error: '分享链接加好友（ReportArkClick）仅微信账号可用' };
-        if (!isShare) return { method: '', inputType, error: '该行不是有效的分享链接（需要同时包含 uid 和 openid）' };
-        return { method: 'ReportArkClick', inputType: 'share_link' };
+        if (!parsed.uid) return { method: '', inputType, error: '该行不是有效的分享链接（需要包含 uid）' };
+        if (!isShare) return { method: '', inputType, error: '该行不是有效的分享链接（需要包含 uid 以及 share_key 或 openid）' };
+        return { method: 'ApplyFriend', inputType: 'share_link' };
     }
     if (mode === 'gid') {
         if (!parsed.pureGid && !parsed.uid) return { method: '', inputType, error: '未找到有效的 GID / uid' };
         return { method: 'ApplyFriend', inputType };
     }
-    if (isShare && wx) return { method: 'ReportArkClick', inputType: 'share_link' };
+    if (isShare) return { method: 'ApplyFriend', inputType: 'share_link' };
     if (parsed.pureGid || parsed.uid) return { method: 'ApplyFriend', inputType };
-    return { method: '', inputType, error: '无法识别：请粘贴纯数字 GID 或 ?uid=...&openid=... 分享参数' };
+    return { method: '', inputType, error: '无法识别：请粘贴纯数字 GID 或 ?uid=...&share_key=... 分享参数' };
 }
 
 function describeError(error: any): { error: string; errorCode?: number; errorMessage?: string } {
@@ -379,48 +388,84 @@ async function sendApplyFriend(gid: number, applyKey: string): Promise<void> {
     types.ApplyFriendReply.decode(replyBody && replyBody.length ? replyBody : Buffer.alloc(0));
 }
 
-async function applyByGid(gid: number, base: ManualAddItemResult): Promise<ManualAddItemResult> {
-    let applyKey = '';
-    try {
-        const reply = await enterFriendFarm(gid);
-        applyKey = String(reply?.apply_key || reply?.applyKey || '').trim();
-    } catch (error: any) {
-        return { ...base, ok: false, enterOk: false, applyKeyPrefix: '', applySent: false, ...describeError(error) };
-    }
+/** 分享卡片进入对方农场时抓包确认的 reason / host_type。 */
+const ENTER_REASON_SHARE = 5;
+const SHARE_HOST_TYPE = 0;
 
+/**
+ * Enter 进入对方农场 → 取 EnterReply.apply_key → ApplyFriend → finally 里 Leave。
+ * 顺序与真实客户端一致：ApplyFriend 在 Leave 之前。
+ */
+async function enterAndApply(
+    gid: number,
+    base: ManualAddItemResult,
+    enter: () => Promise<any>,
+    missingKeyError: string,
+): Promise<ManualAddItemResult> {
+    let enterOk = false;
     try {
-        await leaveFriendFarm(gid);
-    } catch {
-        // Leave 失败不影响后续申请。
-    }
+        let applyKey = '';
+        try {
+            const reply = await enter();
+            enterOk = true;
+            applyKey = String(reply?.apply_key || reply?.applyKey || '').trim();
+        } catch (error: any) {
+            return { ...base, ok: false, enterOk: false, applyKeyPrefix: '', applySent: false, ...describeError(error) };
+        }
 
-    if (!applyKey) {
-        return {
-            ...base,
-            ok: false,
-            enterOk: true,
-            applyKeyPrefix: '',
-            applySent: false,
-            error: 'Enter 成功但回包没有加好友凭证（apply_key），未发送申请',
-        };
-    }
+        if (!applyKey) {
+            return {
+                ...base,
+                ok: false,
+                enterOk: true,
+                applyKeyPrefix: '',
+                applySent: false,
+                error: missingKeyError,
+            };
+        }
 
-    const applyKeyPrefix = applyKey.slice(0, 8);
-    try {
-        await sendApplyFriend(gid, applyKey);
-        return { ...base, ok: true, enterOk: true, applyKeyPrefix, applySent: true };
-    } catch (error: any) {
-        return { ...base, ok: false, enterOk: true, applyKeyPrefix, applySent: true, ...describeError(error) };
+        const applyKeyPrefix = applyKey.slice(0, 8);
+        try {
+            await sendApplyFriend(gid, applyKey);
+            return { ...base, ok: true, enterOk: true, applyKeyPrefix, applySent: true };
+        } catch (error: any) {
+            return { ...base, ok: false, enterOk: true, applyKeyPrefix, applySent: true, ...describeError(error) };
+        }
+    } finally {
+        if (enterOk) {
+            try {
+                await leaveFriendFarm(gid);
+            } catch {
+                // Leave 失败不影响申请结果。
+            }
+        }
     }
 }
 
+async function applyByGid(gid: number, base: ManualAddItemResult): Promise<ManualAddItemResult> {
+    return enterAndApply(
+        gid,
+        base,
+        () => enterFriendFarm(gid),
+        'Enter 成功但回包没有加好友凭证（apply_key），未发送申请',
+    );
+}
+
+/** 分享链接：Enter(reason=5, host_type=0, share_key) 取凭证 → ApplyFriend → Leave。不调用 ReportArkClick。 */
 async function applyByShareLink(parsed: ParsedLine, base: ManualAddItemResult): Promise<ManualAddItemResult> {
-    try {
-        await sendReportArkClick(parsed.uid, parsed.openid, parsed.shareSource || '0');
-        return { ...base, ok: true };
-    } catch (error: any) {
-        return { ...base, ok: false, ...describeError(error) };
-    }
+    const gid = base.gid;
+    return enterAndApply(
+        gid,
+        base,
+        () => enterFriendFarm(gid, {
+            reason: ENTER_REASON_SHARE,
+            hostType: SHARE_HOST_TYPE,
+            ...(parsed.shareKey ? { shareKey: parsed.shareKey } : {}),
+        }),
+        parsed.shareKey
+            ? '通过分享链接进入成功，但回包没有加好友凭证（apply_key），未发送申请'
+            : '该分享链接没有 share_key，进入后回包没有加好友凭证（apply_key），未发送申请',
+    );
 }
 
 async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean): Promise<ManualAddItemResult> {
@@ -434,7 +479,7 @@ async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean)
         gid: gidText ? Number(gidText) : 0,
     };
     if (choice.error) return { ...base, error: choice.error };
-    if (choice.method === 'ReportArkClick') return applyByShareLink(parsed, base);
+    if (choice.inputType === 'share_link' && mode !== 'gid') return applyByShareLink(parsed, base);
     return applyByGid(base.gid, base);
 }
 
