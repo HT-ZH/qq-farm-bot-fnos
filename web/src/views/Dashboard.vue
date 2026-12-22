@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { OverviewSnapshot } from '@/utils/fnos-overview'
+import type { OverviewSnapshot, TodayDeltaView } from '@/utils/fnos-overview'
 import { useIntervalFn, useNow } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -14,7 +14,7 @@ import { getPlatformLabel, useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useRanchStore } from '@/stores/ranch'
 import { useStatusStore } from '@/stores/status'
-import { buildFarmSnapshot, buildRanchSnapshot, formatUpdatedAt, mergeOverviewAssets } from '@/utils/fnos-overview'
+import { buildFarmSnapshot, buildRanchSnapshot, formatTodayDelta, formatUpdatedAt, mergeOverviewAssets, todayDeltaGroups, todayDeltaTone } from '@/utils/fnos-overview'
 
 // 2026-11-23 首页合并概览：农场、牧场放在同一个首页（农场、牧场两个空间的「概览」都是这一页）。
 // 当前所在空间读实时数据；另一边读服务端缓存的快照（/api/fnos/overview-cache），不额外实时查游戏。
@@ -87,16 +87,27 @@ const ranchSnap = computed<OverviewSnapshot | null>(() => ranchLive.value
     })
   : cache.value.ranch)
 
+// 今日农场 / 今日牧场的经验、资产、库存净增减（服务端按账号持久化当天基准）
+const todayDelta = ref<TodayDeltaView | null>(null)
+function deltaGroups(space: 'farm' | 'ranch') {
+  return todayDeltaGroups(todayDelta.value, space)
+}
+
 async function loadCache(reset = true) {
   const id = String(currentAccountId.value || '')
-  if (reset)
+  if (reset) {
     cache.value = { farm: null, ranch: null }
-  if (!id)
+    todayDelta.value = null
+  }
+  if (!id) {
+    todayDelta.value = null
     return
+  }
   try {
     const { data } = await api.get('/api/fnos/overview-cache', { headers: { 'x-account-id': id }, skipErrorToast: true } as any)
     if (data?.ok && String(currentAccountId.value || '') === id)
       cache.value = { farm: data.data?.farm || null, ranch: data.data?.ranch || null }
+      todayDelta.value = data.data?.todayDelta || null
   }
   catch {
     // 缓存读不到就当作没有，对应区块显示「暂无缓存」
@@ -416,6 +427,22 @@ useIntervalFn(() => loadCache(false), 30000)
               <div v-else class="ov-stamp">
                 {{ g.snap ? '暂无统计' : '暂无缓存' }}
               </div>
+              <!-- 今日经验 / 资产 / 库存净增减：以当天第一次读到的真实数值为基准 -->
+              <template v-for="grp in deltaGroups(g.space)" :key="grp.key">
+                <div class="ov-delta-label">
+                  {{ grp.label }}增减
+                </div>
+                <dl class="ov-mini-grid">
+                  <div v-for="item in grp.items" :key="item.key" class="ranch-todo ranch-todo--mini" :class="{ 'is-zero': todayDeltaTone(item) === 'zero' }">
+                    <dt class="text-xs text-gray-500 dark:text-gray-400">
+                      {{ item.label }}
+                    </dt>
+                    <dd class="ov-delta m-0 tabular-nums font-semibold" :class="`is-${todayDeltaTone(item)}`">
+                      {{ formatTodayDelta(item) }}
+                    </dd>
+                  </div>
+                </dl>
+              </template>
             </div>
           </div>
 
@@ -784,6 +811,28 @@ useIntervalFn(() => loadCache(false), 30000)
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ov-delta-label {
+  margin: 6px 0 4px;
+  color: var(--ui-muted);
+  font-size: 11px;
+}
+
+.ov-delta.is-up {
+  color: #059669;
+}
+
+.ov-delta.is-down {
+  color: #f43f5e;
+}
+
+.dark .ov-delta.is-up {
+  color: #34d399;
+}
+
+.dark .ov-delta.is-down {
+  color: #fb7185;
 }
 
 .ov-tile__delta {
