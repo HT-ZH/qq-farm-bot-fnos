@@ -1326,6 +1326,9 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'delFriend':
                     result = await deleteFriend(args[0]);
                     break;
+                case 'manualAddFriends': // 在线手动加好友（分享链接 ReportArkClick / 按 GID ApplyFriend）
+                    result = await require('../services/friend/manual-friend-add').manualAddFriends(args[0] || {});
+                    break;
                 case 'getSeeds':
                     result = await getAvailableSeeds(args[0] === true);
                     break;

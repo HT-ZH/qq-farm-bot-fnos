@@ -226,6 +226,9 @@ async function loadProto(): Promise<void> {
     types.RejectFriendsReply = root.lookupType('gamepb.friendpb.RejectFriendsReply');
     types.DelFriendRequest = root.lookupType('gamepb.friendpb.DelFriendRequest');
     types.DelFriendReply = root.lookupType('gamepb.friendpb.DelFriendReply');
+    // 在线手动加好友：按 GID 申请
+    types.ApplyFriendRequest = root.lookupType('gamepb.friendpb.ApplyFriendRequest');
+    types.ApplyFriendReply = root.lookupType('gamepb.friendpb.ApplyFriendReply');
     types.SyncAllFriendsRequest = root.lookupType('gamepb.friendpb.SyncAllRequest');
     types.SyncAllFriendsReply = root.lookupType('gamepb.friendpb.SyncAllReply');
     types.GetGameFriendsRequest = root.lookupType('gamepb.friendpb.GetGameFriendsRequest');

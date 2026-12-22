@@ -152,6 +152,31 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    // API: 在线手动加好友（已登录账号直接触发，无需重新登录）
+    // body: { text?: string, lines?: string[], mode?: 'auto' | 'share_link' | 'gid' }
+    app.post('/api/friends/manual-add', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const text = typeof body.text === 'string' ? body.text : '';
+        const lines = Array.isArray(body.lines) ? body.lines.map((v: unknown) => String(v ?? '')) : undefined;
+        if (!text.trim() && !(lines && lines.some((l: string) => l.trim()))) {
+            return res.status(400).json({ ok: false, error: '请输入至少一行 GID 或分享链接' });
+        }
+        const mode = typeof body.mode === 'string' ? body.mode : 'auto';
+
+        try {
+            const data = await ctx.provider.manualAddFriends(id, { text, ...(lines ? { lines } : {}), mode });
+            if (data && data.error && (!Array.isArray(data.results) || data.results.length === 0)) {
+                return res.status(400).json({ ok: false, error: data.error, data });
+            }
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
     // API: 游戏内删除好友
     app.post('/api/friend/:gid/delete', async (req: Request, res: Response) => {
         const id = getAccId(ctx, req);
