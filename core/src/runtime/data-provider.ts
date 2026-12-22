@@ -182,6 +182,7 @@ function createDataProvider(options: DataProviderOptions) {
         startManualAddFriendsJob: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'startManualAddFriendsJob', payload),
         getManualAddFriendsJobStatus: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getManualAddFriendsJobStatus'),
         stopManualAddFriendsJob: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'stopManualAddFriendsJob'),
+        clearManualAddAppliedHistory: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'clearManualAddAppliedHistory'),
         getBulletinList: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getBulletinList'), // 游戏公告列表
         getBulletinDetail: (accountRef: string, bulletinId: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'getBulletinDetail', bulletinId), // 游戏公告正文
         getBag: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getBag'),

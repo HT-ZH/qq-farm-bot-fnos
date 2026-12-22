@@ -18,6 +18,14 @@ const {
     buildKnownFriendGidSettings,
 } = require('./middleware');
 
+/** 「忽略已申请过的好友」：缺省为 true；只有明确的 false / 'false' / 0 / '0' 才关闭。 */
+function parseIgnoreApplied(value: unknown): boolean {
+    if (value === undefined || value === null || value === '') return true;
+    if (value === false || value === 0) return false;
+    const t = String(value).trim().toLowerCase();
+    return !(t === 'false' || t === '0' || t === 'off' || t === 'no');
+}
+
 function mountFriendRoutes(app: Application, ctx: AdminContext): void {
 
     // API: 好友列表
@@ -167,7 +175,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.manualAddFriends(id, { text, ...(lines ? { lines } : {}), mode });
+            const data = await ctx.provider.manualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
             if (data && data.error && (!Array.isArray(data.results) || data.results.length === 0)) {
                 return res.status(400).json({ ok: false, error: data.error, data });
             }
@@ -192,7 +200,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.previewManualAddFriends(id, { text, ...(lines ? { lines } : {}), mode });
+            const data = await ctx.provider.previewManualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
             if (data && data.ok === false) {
                 return res.status(400).json({ ok: false, error: data.error || '预览失败', data });
             }
@@ -217,7 +225,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.startManualAddFriendsJob(id, { text, ...(lines ? { lines } : {}), mode });
+            const data = await ctx.provider.startManualAddFriendsJob(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
             if (data && data.ok === false) {
                 const status = data.code === 'JOB_RUNNING' ? 409 : 400;
                 return res.status(status).json({ ok: false, error: data.error || '启动后台加好友任务失败', code: data.code, data: data.job });
@@ -247,6 +255,21 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         try {
             const data = await ctx.provider.stopManualAddFriendsJob(id);
             res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 清空当前账号「已申请过」的 GID 记录（用于「忽略已申请过的好友」过滤）
+    app.post('/api/friends/manual-add/clear-applied', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        try {
+            const data = await ctx.provider.clearManualAddAppliedHistory(id);
+            if (data && data.ok === false) {
+                return res.status(400).json({ ok: false, error: data.error || '清空已申请记录失败', data });
+            }
+            res.json({ ok: true, data: { clearedCount: Number(data?.clearedCount) || 0, appliedRecordCount: 0 } });
         } catch (e: any) {
             handleApiError(res, e);
         }

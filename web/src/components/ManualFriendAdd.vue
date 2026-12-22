@@ -48,6 +48,10 @@ interface PreviewData {
   friendListPartial?: boolean
   pendingItems: PendingItem[]
   skippedExistingGids: number[]
+  ignoreApplied?: boolean
+  appliedBeforeCount?: number
+  skippedAppliedGids?: number[]
+  appliedRecordCount?: number
   invalidItems?: Array<{ maskedInput: string, error: string }>
   error?: string
 }
@@ -78,6 +82,10 @@ interface JobStatus {
   results: ItemResult[]
   resultsTruncated?: boolean
   skippedExistingGids?: number[]
+  ignoreApplied?: boolean
+  appliedBeforeCount?: number
+  skippedAppliedGids?: number[]
+  appliedRecordCount?: number
   invalidItems?: Array<{ maskedInput: string, error: string }>
 }
 
@@ -98,6 +106,14 @@ const text = ref('')
 const mode = ref<'auto' | 'share_link' | 'gid'>('auto')
 const importedFileName = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+
+// 「忽略已申请过的好友」：默认开启，可随时取消
+const ignoreApplied = ref(true)
+// 当前账号已记录的「申请过的 GID」数量
+const appliedRecordCount = ref(0)
+const clearing = ref(false)
+const clearConfirming = ref(false)
+let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null
 
 const previewing = ref(false)
 const starting = ref(false)
@@ -120,7 +136,7 @@ const busy = computed(() => previewing.value || starting.value || jobRunning.val
 const hasJob = computed(() => !!job.value?.hasJob)
 
 function currentKey() {
-  return [String(currentAccountId.value ?? ''), mode.value, text.value].join('|')
+  return [String(currentAccountId.value ?? ''), mode.value, ignoreApplied.value ? '1' : '0', text.value].join('|')
 }
 
 const previewFresh = computed(() => !!preview.value && preview.value.friendListChecked && previewKey.value === currentKey())
@@ -130,6 +146,15 @@ watch([text, mode, currentAccountId], () => {
     preview.value = null
     previewKey.value = ''
   }
+})
+
+// 切换「忽略已申请过的好友」：已检测过且有内容时立即重新检测，让待发送数量马上更新
+watch(ignoreApplied, async () => {
+  const hadPreview = !!preview.value
+  preview.value = null
+  previewKey.value = ''
+  if (hadPreview && lineCount.value > 0 && currentAccountId.value && !previewing.value && !jobRunning.value)
+    await runPreview()
 })
 
 function stopPolling() {
@@ -167,8 +192,11 @@ async function fetchStatus() {
     if (seq !== statusSeq || String(currentAccountId.value ?? '') !== String(accountId))
       return
     const payload = res.data || {}
-    if (payload.ok !== false && payload.data)
+    if (payload.ok !== false && payload.data) {
       applyJob(payload.data)
+      if (typeof payload.data.appliedRecordCount === 'number')
+        appliedRecordCount.value = payload.data.appliedRecordCount
+    }
   }
   catch {
     // 账号未连接或网络抖动时保留上一次状态，下次轮询再试
@@ -177,6 +205,8 @@ async function fetchStatus() {
 
 watch(currentAccountId, () => {
   statusSeq++
+  appliedRecordCount.value = 0
+  clearConfirming.value = false
   stopPolling()
   job.value = null
   errorText.value = ''
@@ -204,7 +234,7 @@ function methodLabel(method: string) {
 function detailText(r: ItemResult) {
   const parts: string[] = []
   if (r.skipped)
-    parts.push('已是好友，已跳过')
+    parts.push(r.skipReason === 'already_applied' ? '已申请过，已跳过' : '已是好友，已跳过')
   if (r.method === 'ApplyFriend' && !r.skipped) {
     if (r.enterOk === false)
       parts.push('Enter 失败')
@@ -320,12 +350,14 @@ async function runPreview(): Promise<boolean> {
   const key = currentKey()
   previewing.value = true
   try {
-    const res = await api.post('/api/friends/manual-add/preview', { text: text.value, mode: mode.value }, {
+    const res = await api.post('/api/friends/manual-add/preview', { text: text.value, mode: mode.value, ignoreApplied: ignoreApplied.value }, {
       ...accountHeaders(),
       timeout: 70000,
     })
     const payload = res.data || {}
     const data: PreviewData | undefined = payload.data
+    if (data && typeof data.appliedRecordCount === 'number')
+      appliedRecordCount.value = data.appliedRecordCount
     if (payload.ok === false || !data || !data.friendListChecked) {
       preview.value = data || null
       previewKey.value = ''
@@ -338,6 +370,8 @@ async function runPreview(): Promise<boolean> {
   }
   catch (error: any) {
     const data = error?.response?.data?.data
+    if (data && typeof data.appliedRecordCount === 'number')
+      appliedRecordCount.value = data.appliedRecordCount
     preview.value = data || null
     previewKey.value = ''
     errorText.value = getApiErrorMessage(error, '检测已有好友失败')
@@ -361,7 +395,7 @@ async function startSend() {
   starting.value = true
   statusSeq++
   try {
-    const res = await api.post('/api/friends/manual-add/start', { text: text.value, mode: mode.value }, {
+    const res = await api.post('/api/friends/manual-add/start', { text: text.value, mode: mode.value, ignoreApplied: ignoreApplied.value }, {
       ...accountHeaders(),
       timeout: 70000,
     })
@@ -388,6 +422,47 @@ async function startSend() {
   }
   finally {
     starting.value = false
+  }
+}
+
+/** 清空当前账号的「已申请过」记录：第一次点击进入确认状态，再点一次「确认清空」才执行。 */
+async function clearAppliedHistory() {
+  if (!currentAccountId.value)
+    return
+  if (!clearConfirming.value) {
+    clearConfirming.value = true
+    if (clearConfirmTimer)
+      clearTimeout(clearConfirmTimer)
+    clearConfirmTimer = setTimeout(() => {
+      clearConfirming.value = false
+    }, 5000)
+    return
+  }
+  clearConfirming.value = false
+  if (clearConfirmTimer)
+    clearTimeout(clearConfirmTimer)
+  clearing.value = true
+  errorText.value = ''
+  try {
+    const res = await api.post('/api/friends/manual-add/clear-applied', {}, accountHeaders())
+    const payload = res.data || {}
+    if (payload.ok === false) {
+      errorText.value = getApiErrorMessage(payload, '清空记录失败')
+      return
+    }
+    appliedRecordCount.value = Number(payload.data?.appliedRecordCount) || 0
+    infoText.value = ['已清空申请过的 GID 记录（', Number(payload.data?.clearedCount) || 0, ' 个）'].join('')
+    if (preview.value && lineCount.value > 0 && !jobRunning.value) {
+      preview.value = null
+      previewKey.value = ''
+      await runPreview()
+    }
+  }
+  catch (error: any) {
+    errorText.value = getApiErrorMessage(error, '清空记录失败')
+  }
+  finally {
+    clearing.value = false
   }
 }
 
@@ -432,7 +507,7 @@ async function stopSending() {
         v-model="text"
         :rows="4"
         placeholder="?uid=1234567890&amp;openid=xxxx&amp;share_source=1&amp;doc_id=10&#10;1234567890"
-        :disabled="busy || props.disabled"
+        :disabled="previewing || starting || props.disabled"
         class="manual-friend-add__input"
       />
       <div class="manual-friend-add__import">
@@ -441,13 +516,13 @@ async function stopSending() {
           type="file"
           accept=".txt,.log,.csv,text/plain"
           class="manual-friend-add__file"
-          :disabled="busy || props.disabled"
+          :disabled="previewing || starting || props.disabled"
           @change="onFileChange"
         >
         <BaseButton
           variant="secondary"
           size="sm"
-          :disabled="busy || props.disabled"
+          :disabled="previewing || starting || props.disabled"
           @click="openFilePicker"
         >
           导入 .txt 文件
@@ -458,11 +533,20 @@ async function stopSending() {
     <div class="manual-friend-add__row">
       <label class="manual-friend-add__mode">
         方式
-        <select v-model="mode" :disabled="busy || props.disabled">
+        <select v-model="mode" :disabled="previewing || starting || props.disabled">
           <option value="auto">自动识别</option>
           <option value="share_link">分享链接 (ReportArkClick)</option>
           <option value="gid">按 GID 申请 (ApplyFriend)</option>
         </select>
+      </label>
+      <label class="manual-friend-add__toggle" title="开启后，之前已成功发出过申请（对方可能还没同意）的 GID 会被跳过，不再重复申请">
+        <input
+          v-model="ignoreApplied"
+          type="checkbox"
+          role="switch"
+          :disabled="previewing || starting || props.disabled"
+        >
+        忽略已申请过的好友
       </label>
       <BaseButton
         variant="secondary"
@@ -492,6 +576,20 @@ async function stopSending() {
         {{ job?.stopRequested ? '正在停止…' : '停止' }}
       </BaseButton>
     </div>
+    <div class="manual-friend-add__row manual-friend-add__history">
+      <span class="manual-friend-add__detail">已记录 {{ appliedRecordCount }} 个申请过的 GID</span>
+      <BaseButton
+        v-if="appliedRecordCount > 0 || clearConfirming"
+        :variant="clearConfirming ? 'danger' : 'secondary'"
+        size="sm"
+        :loading="clearing"
+        :disabled="clearing || props.disabled || !currentAccountId || jobRunning"
+        @click="clearAppliedHistory"
+      >
+        {{ clearConfirming ? '确认清空' : '清空记录' }}
+      </BaseButton>
+      <span v-if="clearConfirming" class="manual-friend-add__detail">再点一次「确认清空」，清空后这些 GID 下次可以再次申请</span>
+    </div>
     <p v-if="infoText" class="manual-friend-add__result">
       {{ infoText }}
     </p>
@@ -500,7 +598,9 @@ async function stopSending() {
     </p>
     <div v-if="preview" class="manual-friend-add__summary">
       <p class="manual-friend-add__bar" :class="{ 'is-stale': !previewFresh && preview.friendListChecked }">
-        检测结果：共 {{ preview.inputLines }} 行 · 去重 {{ preview.duplicatesRemoved }} 条 · 已是好友已过滤 {{ preview.existingFriendCount }} 条 · 待发送 {{ preview.pendingCount }} 条<template v-if="preview.invalidLines">
+        检测结果：共 {{ preview.inputLines }} 行 · 去重 {{ preview.duplicatesRemoved }} 条 · 已是好友 {{ preview.existingFriendCount }} 条 · 已申请过 {{ preview.appliedBeforeCount || 0 }} 条<template v-if="preview.ignoreApplied === false">
+          （未忽略）
+        </template> · 待发送 {{ preview.pendingCount }} 条<template v-if="preview.invalidLines">
           · 无效 {{ preview.invalidLines }} 条
         </template>
         <template v-if="preview.friendListChecked">
@@ -523,6 +623,15 @@ async function stopSending() {
           </li>
         </ul>
       </details>
+      <details v-if="preview.skippedAppliedGids && preview.skippedAppliedGids.length" class="manual-friend-add__pending">
+        <summary>查看已申请过而跳过的 GID（{{ preview.skippedAppliedGids.length }}）</summary>
+        <ul class="manual-friend-add__list">
+          <li v-for="gid in preview.skippedAppliedGids" :key="gid" class="is-skip">
+            <span class="manual-friend-add__gid">{{ gid }}</span>
+            <span class="manual-friend-add__detail">之前已申请过，已跳过</span>
+          </li>
+        </ul>
+      </details>
       <details v-if="preview.invalidItems && preview.invalidItems.length" class="manual-friend-add__pending">
         <summary>查看无效行（{{ preview.invalidLines }}）</summary>
         <ul class="manual-friend-add__list">
@@ -535,7 +644,9 @@ async function stopSending() {
     </div>
     <div v-if="hasJob && job" class="manual-friend-add__summary">
       <p class="manual-friend-add__bar">
-        后台任务：共 {{ job.inputLines }} 行 · 去重 {{ job.duplicatesRemoved }} 条 · 已是好友已过滤 {{ job.existingFriendCount }} 条<template v-if="job.invalidLines">
+        后台任务：共 {{ job.inputLines }} 行 · 去重 {{ job.duplicatesRemoved }} 条 · 已是好友 {{ job.existingFriendCount }} 条 · 已申请过 {{ job.appliedBeforeCount || 0 }} 条<template v-if="job.ignoreApplied === false">
+          （未忽略）
+        </template><template v-if="job.invalidLines">
           · 无效 {{ job.invalidLines }} 条
         </template> · 待发送 {{ job.total }} 条
       </p>
@@ -565,6 +676,15 @@ async function stopSending() {
           <li v-for="gid in job.skippedExistingGids" :key="gid" class="is-skip">
             <span class="manual-friend-add__gid">{{ gid }}</span>
             <span class="manual-friend-add__detail">已是好友，已跳过</span>
+          </li>
+        </ul>
+      </details>
+      <details v-if="job.skippedAppliedGids && job.skippedAppliedGids.length" class="manual-friend-add__pending">
+        <summary>查看已申请过而跳过的 GID（{{ job.skippedAppliedGids.length }}）</summary>
+        <ul class="manual-friend-add__list">
+          <li v-for="gid in job.skippedAppliedGids" :key="gid" class="is-skip">
+            <span class="manual-friend-add__gid">{{ gid }}</span>
+            <span class="manual-friend-add__detail">之前已申请过，已跳过</span>
           </li>
         </ul>
       </details>
@@ -658,6 +778,23 @@ async function stopSending() {
   white-space: nowrap;
   font-size: 12px;
   color: var(--ui-text-secondary, #6b7280);
+}
+
+.manual-friend-add__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.manual-friend-add__toggle input {
+  cursor: pointer;
+}
+
+.manual-friend-add__history {
+  font-size: 12px;
 }
 
 .manual-friend-add__row {

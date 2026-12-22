@@ -1,5 +1,7 @@
 // 在线手动加好友：解析、去重、ReportArkClick / ApplyFriend / auto、非微信拒绝、Enter 失败、批量上限
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const protobuf = require('protobufjs');
@@ -18,7 +20,7 @@ function gameError(code, message) {
     return e;
 }
 
-function harness({ platform = 'wx', enter, applyError, arkError, friends = [], friendsError, friendsPartial } = {}) {
+function harness({ platform = 'wx', enter, applyError, arkError, friends = [], friendsError, friendsPartial, accountId = 'test-account', storeDir } = {}) {
     const calls = [];
     const logs = [];
     const sleeps = [];
@@ -60,7 +62,15 @@ function harness({ platform = 'wx', enter, applyError, arkError, friends = [], f
     const id = require.resolve('../dist/services/friend/manual-friend-add');
     delete require.cache[id];
     const mod = require(id);
-    return { mod, calls, logs, sleeps };
+    // 已申请记录写入独立临时目录，避免污染真实数据目录，也避免测试之间互相影响
+    const dir = storeDir || fs.mkdtempSync(path.join(os.tmpdir(), 'qqfarm-applied-'));
+    const wrap = (fn) => (payload, options = {}) => fn(payload, { accountId, storeDir: dir, ...options });
+    for (const name of ['manualAddFriends', 'previewManualAddFriends', 'startManualAddFriendsJob']) {
+        mod[name] = wrap(mod[name].bind(mod));
+    }
+    const origClear = mod.clearManualAddAppliedHistory.bind(mod);
+    mod.clearManualAddAppliedHistory = (options = {}) => origClear({ accountId, storeDir: dir, ...options });
+    return { mod, calls, logs, sleeps, storeDir: dir, accountId, store: require('../dist/services/friend/manual-friend-applied') };
 }
 
 const share = (uid, extra = '') => `?uid=${uid}&openid=test_openid_1234567890123456&share_key=0123456789abcdef0123456789abcdef&share_source=1&doc_id=10&swt=0${extra}`;
@@ -487,4 +497,181 @@ test('后台任务：单条异常记录为失败，不影响后续条目', async
     assert.equal(end.processed, 2);
     assert.equal(end.failCount, 2);
     assert.equal(end.results[0].errorCode, 1001);
+});
+
+// ===== 已申请过的 GID 记录（按账号持久化）与「忽略已申请过的好友」 =====
+
+function readStoreFile(dir, accountId) {
+    return fs.readFileSync(path.join(dir, accountId + '.json'), 'utf8');
+}
+
+test('已申请记录：成功发送后立即落盘，只保存 gid / appliedAt / method，不写 openid / share_key', async () => {
+    const h = harness({ platform: 'wx' });
+    const res = await h.mod.manualAddFriends({ text: [share('1234567890'), '2345678901'].join('\n') });
+    assert.equal(res.okCount, 2);
+    const raw = readStoreFile(h.storeDir, 'test-account');
+    const doc = JSON.parse(raw);
+    assert.equal(doc.version, 1);
+    assert.ok(Number(doc.updatedAt) > 0);
+    assert.deepEqual(Object.keys(doc.records).sort(), ['1234567890', '2345678901']);
+    assert.equal(doc.records['1234567890'].method, 'ReportArkClick');
+    assert.equal(doc.records['2345678901'].method, 'ApplyFriend');
+    assert.ok(Number(doc.records['1234567890'].appliedAt) > 0);
+    assert.deepEqual(Object.keys(doc).sort(), ['records', 'updatedAt', 'version']);
+    for (const r of Object.values(doc.records)) assert.deepEqual(Object.keys(r).sort(), ['appliedAt', 'method']);
+    assert.ok(!raw.includes('test_openid'));
+    assert.ok(!raw.includes('0123456789abcdef'));
+    assert.ok(!raw.includes('openid'));
+    assert.ok(!raw.includes('share_key'));
+    assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 2);
+    assert.equal(res.appliedRecordCount, 2);
+});
+
+test('已申请记录：后台任务成功发送也落盘；失败的发送不记录', async () => {
+    let h = harness({ platform: 'wx' });
+    await h.mod.startManualAddFriendsJob({ text: share('1234567890') }, { delayMs: 0 });
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.equal(h.mod.getManualAddFriendsJobStatus().okCount, 1);
+    assert.deepEqual([...h.store.loadAppliedGids('test-account', { storeDir: h.storeDir })], [1234567890]);
+
+    h = harness({ platform: 'wx', arkError: gameError(1001, '拒绝'), enter: () => { throw gameError(1002, '无法进入'); } });
+    const res = await h.mod.manualAddFriends({ text: [share('1234567890'), '2345678901'].join('\n') });
+    assert.equal(res.failCount, 2);
+    assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 0);
+
+    await h.mod.startManualAddFriendsJob({ text: share('3456789012') }, { delayMs: 0 });
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.equal(h.mod.getManualAddFriendsJobStatus().failCount, 1);
+    assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 0);
+});
+
+test('忽略已申请过：默认开启时，预览与后台启动都跳过之前申请过的 GID（appliedBeforeCount=1），不重复发送', async () => {
+    const h = harness({ platform: 'wx' });
+    let res = await h.mod.manualAddFriends({ text: share('1234567890') });
+    assert.equal(res.okCount, 1);
+
+    // 模拟应用 / 账号重启：重新加载模块，记录仍从磁盘读到
+    const id = require.resolve('../dist/services/friend/manual-friend-add');
+    delete require.cache[id];
+
+    const pv = await h.mod.previewManualAddFriends({ text: [share('1234567890'), share('2345678901')].join('\n') });
+    assert.equal(pv.ok, true);
+    assert.equal(pv.ignoreApplied, true);
+    assert.equal(pv.appliedBeforeCount, 1);
+    assert.deepEqual(pv.skippedAppliedGids, [1234567890]);
+    assert.equal(pv.appliedRecordCount, 1);
+    assert.equal(pv.pendingCount, 1);
+    assert.deepEqual(pv.pendingItems.map(i => i.gid), [2345678901]);
+
+    h.calls.length = 0;
+    const st = await h.mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901')].join('\n') }, { delayMs: 0 });
+    assert.equal(st.ok, true);
+    assert.equal(st.ignoreApplied, true);
+    assert.equal(st.appliedBeforeCount, 1);
+    assert.deepEqual(st.skippedAppliedGids, [1234567890]);
+    assert.equal(st.total, 1);
+    assert.equal(st.skippedCount, 1);
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['2345678901']);
+
+    // 同步发送接口同样跳过
+    h.calls.length = 0;
+    res = await h.mod.manualAddFriends({ text: share('1234567890') });
+    assert.equal(res.skippedCount, 1);
+    assert.equal(res.appliedBeforeCount, 1);
+    assert.equal(res.results[0].skipReason, 'already_applied');
+    assert.ok(!h.calls.some(c => c.method === 'ReportArkClick'));
+});
+
+test('忽略已申请过：ignoreApplied=false 时包含并重新发送之前申请过的 GID，但仍跳过已是好友', async () => {
+    const h = harness({ platform: 'wx', friends: [3456789012] });
+    h.store.recordAppliedGid('test-account', 1234567890, 'ReportArkClick', { storeDir: h.storeDir });
+    const text = [share('1234567890'), share('3456789012'), share('2345678901')].join('\n');
+
+    let pv = await h.mod.previewManualAddFriends({ text });
+    assert.equal(pv.appliedBeforeCount, 1);
+    assert.deepEqual(pv.pendingItems.map(i => i.gid), [2345678901]);
+
+    pv = await h.mod.previewManualAddFriends({ text, ignoreApplied: false });
+    assert.equal(pv.ignoreApplied, false);
+    assert.equal(pv.appliedBeforeCount, 0);
+    assert.deepEqual(pv.skippedAppliedGids, []);
+    assert.equal(pv.existingFriendCount, 1);
+    assert.deepEqual(pv.pendingItems.map(i => i.gid), [1234567890, 2345678901]);
+
+    const st = await h.mod.startManualAddFriendsJob({ text, ignoreApplied: false }, { delayMs: 0 });
+    assert.equal(st.ignoreApplied, false);
+    assert.equal(st.total, 2);
+    assert.equal(st.existingFriendCount, 1);
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid).sort(), ['1234567890', '2345678901']);
+
+    h.calls.length = 0;
+    const res = await h.mod.manualAddFriends({ text, ignoreApplied: false });
+    assert.equal(res.ignoreApplied, false);
+    assert.equal(res.okCount, 2);
+    assert.equal(res.skippedCount, 1);
+    assert.ok(!h.calls.some(c => c.method === 'ReportArkClick' && c.uid === '3456789012'));
+});
+
+test('清空记录：clearAppliedGids / clearManualAddAppliedHistory 清空持久化记录后，开启忽略也可再次发送', async () => {
+    const h = harness({ platform: 'wx' });
+    await h.mod.manualAddFriends({ text: share('1234567890') });
+    assert.equal(h.mod.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 1);
+
+    const cleared = h.mod.clearManualAddAppliedHistory();
+    assert.deepEqual(cleared, { ok: true, clearedCount: 1, appliedRecordCount: 0 });
+    assert.deepEqual(JSON.parse(readStoreFile(h.storeDir, 'test-account')).records, {});
+
+    const pv = await h.mod.previewManualAddFriends({ text: share('1234567890') });
+    assert.equal(pv.appliedBeforeCount, 0);
+    assert.equal(pv.pendingCount, 1);
+    h.calls.length = 0;
+    const res = await h.mod.manualAddFriends({ text: share('1234567890') });
+    assert.equal(res.okCount, 1);
+    assert.equal(h.calls.filter(c => c.method === 'ReportArkClick').length, 1);
+    assert.equal(h.store.clearAppliedGids('test-account', { storeDir: h.storeDir }), 1);
+    assert.equal(h.store.getAppliedGidCount('test-account', { storeDir: h.storeDir }), 0);
+});
+
+test('账号隔离：账号 A 申请过的 GID 不会让账号 B 跳过，记录分别存放在各自的文件里', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqfarm-applied-iso-'));
+    const a = harness({ platform: 'wx', accountId: 'account-A', storeDir: dir });
+    const res = await a.mod.manualAddFriends({ text: share('1234567890') });
+    assert.equal(res.okCount, 1);
+    assert.ok(fs.existsSync(path.join(dir, 'account-A.json')));
+    assert.ok(!fs.existsSync(path.join(dir, 'account-B.json')));
+
+    const b = harness({ platform: 'wx', accountId: 'account-B', storeDir: dir });
+    const pvB = await b.mod.previewManualAddFriends({ text: share('1234567890') });
+    assert.equal(pvB.appliedBeforeCount, 0);
+    assert.equal(pvB.appliedRecordCount, 0);
+    assert.equal(pvB.pendingCount, 1);
+    b.calls.length = 0;
+    const stB = await b.mod.startManualAddFriendsJob({ text: share('1234567890') }, { delayMs: 0 });
+    assert.equal(stB.appliedBeforeCount, 0);
+    assert.equal(stB.total, 1);
+    assert.ok(await waitFor(() => b.mod.getManualAddFriendsJobStatus().done));
+    assert.deepEqual(b.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890']);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['account-A.json', 'account-B.json']);
+
+    // A 仍然跳过自己申请过的 GID；清空 B 不影响 A
+    const pvA = await a.mod.previewManualAddFriends({ text: share('1234567890') });
+    assert.equal(pvA.appliedBeforeCount, 1);
+    assert.equal(pvA.pendingCount, 0);
+    b.mod.clearManualAddAppliedHistory();
+    assert.equal(a.mod.getAppliedGidCount('account-A', { storeDir: dir }), 1);
+    assert.equal(b.mod.getAppliedGidCount('account-B', { storeDir: dir }), 0);
+
+    // 默认账号取工作进程环境变量 FARM_ACCOUNT_ID
+    const prev = process.env.FARM_ACCOUNT_ID;
+    try {
+        process.env.FARM_ACCOUNT_ID = 'account-A';
+        assert.equal(a.store.getAppliedGidCount(undefined, { storeDir: dir }), 1);
+        process.env.FARM_ACCOUNT_ID = 'account-B';
+        assert.equal(a.store.getAppliedGidCount(undefined, { storeDir: dir }), 0);
+    } finally {
+        if (prev === undefined) delete process.env.FARM_ACCOUNT_ID;
+        else process.env.FARM_ACCOUNT_ID = prev;
+    }
 });

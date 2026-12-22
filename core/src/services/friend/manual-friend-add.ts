@@ -18,6 +18,7 @@ const { types } = require('../../utils/proto');
 const { toLong, log, sleep } = require('../../utils/utils');
 const { enterFriendFarm, leaveFriendFarm, getAllFriends } = require('./api');
 const { sendReportArkClick } = require('../invite');
+const appliedStore = require('./manual-friend-applied');
 
 type ManualAddMode = 'auto' | 'share_link' | 'gid';
 type ItemMethod = 'ReportArkClick' | 'ApplyFriend' | '';
@@ -45,7 +46,7 @@ interface ManualAddItemResult {
     errorCode?: number;
     errorMessage?: string;
     skipped?: boolean;
-    skipReason?: 'already_friend';
+    skipReason?: 'already_friend' | 'already_applied';
 }
 
 interface PendingItem {
@@ -70,6 +71,12 @@ interface ManualAddOptions {
     /** 仅供内部 / 单测覆盖；默认 false = 总是先比对当前好友列表 */
     skipExistingCheck?: boolean;
     getAllFriendsFn?: () => Promise<any>;
+    /** 是否忽略（跳过）之前已成功申请过的 GID，默认 true */
+    ignoreApplied?: boolean;
+    /** 账号标识，默认取工作进程环境变量 FARM_ACCOUNT_ID（单测可覆盖） */
+    accountId?: string;
+    /** 已申请记录存放目录（单测隔离用） */
+    storeDir?: string;
 }
 
 const MAX_LINES_PER_REQUEST = 50;
@@ -236,13 +243,49 @@ async function loadExistingFriendGids(getAllFriendsFn?: () => Promise<any>): Pro
  * 不发送任何好友申请。日志只记录数量，不记录原始行。
  * @param payload { text?: string, lines?: string[], mode?: 'auto'|'share_link'|'gid' }，最多 5000 行
  */
+/** 解析 ignoreApplied：payload 优先，其次 options；缺省 / 无法识别时默认 true。 */
+function resolveIgnoreApplied(payload: any, options: ManualAddOptions = {}): boolean {
+    const raw = payload && typeof payload === 'object' && payload.ignoreApplied !== undefined ? payload.ignoreApplied : options.ignoreApplied;
+    if (raw === undefined || raw === null || raw === '') return true;
+    if (raw === false || raw === 0) return false;
+    const t = String(raw).trim().toLowerCase();
+    return !(t === 'false' || t === '0' || t === 'off' || t === 'no');
+}
+
+function storeOptions(options: ManualAddOptions = {}): { accountId?: string; storeDir?: string } {
+    return { accountId: options.accountId, storeDir: options.storeDir };
+}
+
+function currentAppliedRecordCount(options: ManualAddOptions = {}): number {
+    try {
+        return appliedStore.getAppliedGidCount(undefined, storeOptions(options));
+    } catch {
+        return 0;
+    }
+}
+
+/** 成功发出申请后立即记录该 GID（只记 gid、时间、方式），失败不影响发送结果。 */
+function rememberApplied(result: ManualAddItemResult, options: ManualAddOptions = {}): void {
+    if (!result || result.ok !== true || result.skipped || !(result.gid > 0)) return;
+    try {
+        appliedStore.recordAppliedGid(undefined, result.gid, result.method, storeOptions(options));
+    } catch {
+        // 记录失败不影响加好友结果
+    }
+}
+
 async function previewManualAddFriends(payload: any = {}, options: ManualAddOptions = {}): Promise<any> {
     const mode = normalizeMode(payload?.mode);
     const wx = isWxPlatform(options.platform ?? CONFIG.platform);
+    const ignoreApplied = resolveIgnoreApplied(payload, options);
     const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
     const base = {
         mode,
         platform: wx ? 'wx' : 'qq',
+        ignoreApplied,
+        appliedBeforeCount: 0,
+        skippedAppliedGids: [] as number[],
+        appliedRecordCount: currentAppliedRecordCount(options),
         inputLines: rawLines.length,
         validLines: 0,
         invalidLines: 0,
@@ -264,8 +307,10 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
 
     const items = parseAndDedupe(rawLines);
     const existing = await loadExistingFriendGids(options.getAllFriendsFn);
+    const appliedGids: Set<number> = ignoreApplied ? appliedStore.loadAppliedGids(undefined, storeOptions(options)) : new Set<number>();
     const pendingItems: PendingItem[] = [];
     const skippedExistingGids: number[] = [];
+    const skippedAppliedGids: number[] = [];
     const invalidItems: Array<{ maskedInput: string; error: string }> = [];
     let validLines = 0;
     for (const parsed of items) {
@@ -279,6 +324,10 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
         validLines++;
         if (existing.gids.has(gid)) {
             skippedExistingGids.push(gid);
+            continue;
+        }
+        if (ignoreApplied && appliedGids.has(gid)) {
+            skippedAppliedGids.push(gid);
             continue;
         }
         pendingItems.push({
@@ -297,6 +346,9 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
         invalidLines: invalidItems.length,
         duplicatesRemoved: rawLines.length - items.length,
         existingFriendCount: skippedExistingGids.length,
+        appliedBeforeCount: skippedAppliedGids.length,
+        skippedAppliedGids,
+        appliedRecordCount: currentAppliedRecordCount(options),
         pendingCount: pendingItems.length,
         friendListCount: existing.count,
         friendListChecked: existing.checked,
@@ -306,7 +358,7 @@ async function previewManualAddFriends(payload: any = {}, options: ManualAddOpti
         skippedExistingGids,
         invalidItems: invalidItems.slice(0, 50),
     };
-    log('好友', `手动加好友预览（${mode}）：共 ${result.inputLines} 行，去重 ${result.duplicatesRemoved} 条，有效 ${validLines} 条，无效 ${invalidItems.length} 条，已是好友 ${skippedExistingGids.length} 条，待发送 ${result.pendingItems.length} 条，好友列表${existing.checked ? `已核对（${existing.count} 位）` : '未能核对'}`, {
+    log('好友', `手动加好友预览（${mode}）：共 ${result.inputLines} 行，去重 ${result.duplicatesRemoved} 条，有效 ${validLines} 条，无效 ${invalidItems.length} 条，已是好友 ${skippedExistingGids.length} 条，已申请过 ${skippedAppliedGids.length} 条${ignoreApplied ? '' : '（未开启忽略）'}，待发送 ${result.pendingItems.length} 条，好友列表${existing.checked ? `已核对（${existing.count} 位）` : '未能核对'}`, {
         module: 'friend',
         event: '手动加好友预览',
         result: existing.checked ? 'ok' : 'error',
@@ -388,7 +440,7 @@ async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean)
 
 function logSummary(mode: ManualAddMode, summary: { total: number; okCount: number; failCount: number; skippedCount: number; results: ManualAddItemResult[] }): void {
     const detail = summary.results.map((r) => {
-        const state = r.skipped ? '已是好友跳过' : (r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`);
+        const state = r.skipped ? (r.skipReason === 'already_applied' ? '已申请过跳过' : '已是好友跳过') : (r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`);
         return `${r.gid || '-'}:${r.method || '未执行'}:${state}`;
     }).join('，');
     log('好友', `手动加好友（${mode}）：共 ${summary.total} 条，成功 ${summary.okCount}，跳过 ${summary.skippedCount}，失败 ${summary.failCount}${detail ? `；${detail}` : ''}`, {
@@ -411,8 +463,9 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
     const mode = normalizeMode(payload?.mode);
     const wx = isWxPlatform(options.platform ?? CONFIG.platform);
     const sleepFn = options.sleepFn || sleep;
+    const ignoreApplied = resolveIgnoreApplied(payload, options);
     const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
-    const empty = { mode, platform: wx ? 'wx' : 'qq', total: 0, okCount: 0, skippedCount: 0, failCount: 0, results: [] };
+    const empty = { mode, platform: wx ? 'wx' : 'qq', ignoreApplied, appliedBeforeCount: 0, skippedAppliedGids: [] as number[], total: 0, okCount: 0, skippedCount: 0, failCount: 0, results: [] };
     if (rawLines.length === 0) {
         return { ok: false, error: '请输入至少一行 GID 或分享链接', ...empty };
     }
@@ -437,6 +490,8 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
         }
     }
 
+    const appliedGids: Set<number> = ignoreApplied ? appliedStore.loadAppliedGids(undefined, storeOptions(options)) : new Set<number>();
+    const skippedAppliedGids: number[] = [];
     const results: ManualAddItemResult[] = [];
     let sentAny = false;
     for (const parsed of items) {
@@ -455,9 +510,25 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
             });
             continue;
         }
-        // 只在真正处理（发出请求或校验失败）的条目之间间隔 2 秒；跳过的已有好友不等待
+        if (ignoreApplied && gid > 0 && appliedGids.has(gid)) {
+            const choice = chooseMethod(parsed, mode, wx);
+            skippedAppliedGids.push(gid);
+            results.push({
+                ok: true,
+                skipped: true,
+                skipReason: 'already_applied',
+                input: sanitizeInput(parsed),
+                inputType: choice.inputType,
+                method: choice.method,
+                gid,
+            });
+            continue;
+        }
+        // 只在真正处理（发出请求或校验失败）的条目之间间隔 2 秒；跳过的已有好友 / 已申请过的条目不等待
         if (sentAny) await sleepFn(ITEM_DELAY_MS);
-        results.push(await processItem(parsed, mode, wx));
+        const itemResult = await processItem(parsed, mode, wx);
+        rememberApplied(itemResult, options);
+        results.push(itemResult);
         sentAny = true;
     }
     const skippedCount = results.filter(r => r.skipped).length;
@@ -475,6 +546,10 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
         failCount,
         friendListChecked: checkExisting ? existing.checked : false,
         friendListCount: existing.count,
+        ignoreApplied,
+        appliedBeforeCount: skippedAppliedGids.length,
+        skippedAppliedGids,
+        appliedRecordCount: currentAppliedRecordCount(options),
         results,
     };
     logSummary(mode, summary);
@@ -516,6 +591,9 @@ interface ManualAddJob {
     results: ManualAddItemResult[];
     resultsTruncated: boolean;
     skippedExistingGids: number[];
+    ignoreApplied: boolean;
+    appliedBeforeCount: number;
+    skippedAppliedGids: number[];
     invalidItems: Array<{ maskedInput: string; error: string }>;
 }
 
@@ -558,14 +636,20 @@ function snapshotJob(): any {
             results: [],
             resultsTruncated: false,
             skippedExistingGids: [],
+            ignoreApplied: true,
+            appliedBeforeCount: 0,
+            skippedAppliedGids: [],
             invalidItems: [],
+            appliedRecordCount: currentAppliedRecordCount(),
         };
     }
     return {
         hasJob: true,
         ...currentJob,
+        appliedRecordCount: currentAppliedRecordCount(),
         results: currentJob.results.map(r => ({ ...r })),
         skippedExistingGids: currentJob.skippedExistingGids.slice(),
+        skippedAppliedGids: (currentJob.skippedAppliedGids || []).slice(),
         invalidItems: currentJob.invalidItems.map(i => ({ ...i })),
     };
 }
@@ -621,7 +705,7 @@ function jobDelay(job: ManualAddJob, ms: number, sleepFn?: (ms: number) => Promi
     });
 }
 
-async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: boolean, delayMs: number, sleepFn?: (ms: number) => Promise<void>): Promise<void> {
+async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: boolean, delayMs: number, sleepFn?: (ms: number) => Promise<void>, options: ManualAddOptions = {}): Promise<void> {
     try {
         for (let i = 0; i < pending.length; i++) {
             if (job.stopRequested) break;
@@ -644,6 +728,7 @@ async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: bool
                     ...describeError(error),
                 };
             }
+            rememberApplied(result, options);
             pushJobResult(job, result);
             job.processed++;
             if (result.skipped) job.skippedCount++;
@@ -680,6 +765,7 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
     try {
         const mode = normalizeMode(payload?.mode);
         const wx = isWxPlatform(options.platform ?? CONFIG.platform);
+        const ignoreApplied = resolveIgnoreApplied(payload, options);
         const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
         if (rawLines.length === 0) {
             return { ok: false, code: 'INVALID_INPUT', error: '请输入或导入至少一行 GID 或分享链接', job: snapshotJob() };
@@ -699,8 +785,10 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
             };
         }
 
+        const appliedGids: Set<number> = ignoreApplied ? appliedStore.loadAppliedGids(undefined, storeOptions(options)) : new Set<number>();
         const pending: PendingJobItem[] = [];
         const skippedExistingGids: number[] = [];
+        const skippedAppliedGids: number[] = [];
         const invalidItems: Array<{ maskedInput: string; error: string }> = [];
         let validLines = 0;
         for (const parsed of items) {
@@ -714,6 +802,10 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
             validLines++;
             if (existing.gids.has(gid)) {
                 skippedExistingGids.push(gid);
+                continue;
+            }
+            if (ignoreApplied && appliedGids.has(gid)) {
+                skippedAppliedGids.push(gid);
                 continue;
             }
             pending.push({ parsed, gid });
@@ -738,7 +830,7 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
             total: pending.length,
             processed: 0,
             okCount: 0,
-            skippedCount: skippedExistingGids.length,
+            skippedCount: skippedExistingGids.length + skippedAppliedGids.length,
             failCount: 0,
             stopped: false,
             done: pending.length === 0,
@@ -746,6 +838,9 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
             results: [],
             resultsTruncated: false,
             skippedExistingGids,
+            ignoreApplied,
+            appliedBeforeCount: skippedAppliedGids.length,
+            skippedAppliedGids,
             invalidItems: invalidItems.slice(0, 50),
         };
         currentJob = job;
@@ -761,7 +856,7 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
         jobLogSummary(job, '已启动');
         // 脱离当前请求异步执行；runJobLoop 内部已兜底捕获异常
         setImmediate(() => {
-            void runJobLoop(job, pending, wx, delayMs, options.sleepFn).catch((error: any) => {
+            void runJobLoop(job, pending, wx, delayMs, options.sleepFn, options).catch((error: any) => {
                 job.error = '后台任务异常：' + String(error?.message || error || '未知错误');
                 finishJob(job, '异常结束');
             });
@@ -810,4 +905,25 @@ module.exports = {
     startManualAddFriendsJob,
     getManualAddFriendsJobStatus,
     stopManualAddFriendsJob,
+    clearManualAddAppliedHistory,
+    loadAppliedGids: (accountId?: string, options?: ManualAddOptions) => appliedStore.loadAppliedGids(accountId, options || {}),
+    recordAppliedGid: (accountId: string | undefined, gid: number, method: string, options?: ManualAddOptions) => appliedStore.recordAppliedGid(accountId, gid, method, options || {}),
+    clearAppliedGids: (accountId?: string, options?: ManualAddOptions) => appliedStore.clearAppliedGids(accountId, options || {}),
+    getAppliedGidCount: (accountId?: string, options?: ManualAddOptions) => appliedStore.getAppliedGidCount(accountId, options || {}),
+    resolveIgnoreApplied,
 };
+
+/** 清空当前账号的「已申请过」记录。 */
+function clearManualAddAppliedHistory(options: ManualAddOptions = {}): any {
+    try {
+        const clearedCount = appliedStore.clearAppliedGids(undefined, storeOptions(options));
+        log('好友', '手动加好友：已清空当前账号的已申请记录（' + clearedCount + ' 条）', {
+            module: 'friend',
+            event: '手动加好友清空已申请记录',
+            result: 'ok',
+        });
+        return { ok: true, clearedCount, appliedRecordCount: currentAppliedRecordCount(options) };
+    } catch (error: any) {
+        return { ok: false, error: '清空已申请记录失败：' + String(error?.message || error || '未知错误'), appliedRecordCount: currentAppliedRecordCount(options) };
+    }
+}

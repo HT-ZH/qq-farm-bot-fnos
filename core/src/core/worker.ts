@@ -1342,6 +1342,9 @@ async function handleApiCall(msg: any): Promise<void> {
                 case 'stopManualAddFriendsJob': // 停止后台加好友任务
                     result = require('../services/friend/manual-friend-add').stopManualAddFriendsJob('用户停止');
                     break;
+                case 'clearManualAddAppliedHistory': // 清空当前账号「已申请过」的 GID 记录
+                    result = require('../services/friend/manual-friend-add').clearManualAddAppliedHistory();
+                    break;
                 case 'getSeeds':
                     result = await getAvailableSeeds(args[0] === true);
                     break;
