@@ -218,3 +218,40 @@ test('2026-11-17 按时间表偷菜：自家一轮做完后好友状态轮巡进
     assert.ok(logs.some(l => l.includes('按时间表前往 新朋友（预计成熟')), logs.join('\n'));
     assert.ok(logs.some(l => l.includes('按「不偷大号的菜」跳过')), logs.join('\n'));
 });
+
+
+test('[Fix 6] 只给大号放捣乱：排计划时不提前扣 10 分钟冷却，实际拜访 noteMasterBadVisited 后才写入冷却', () => {
+    coop.resetFnosAltCoopRuntime();
+    const cfg = { enabled: true, masterGid: MASTER, masterName: '大号', noStealMaster: false, badOnly: true };
+    const friends = [friendEntry(MASTER, '大号', {})];
+    const now = 20_000_000;
+
+    // 第一次排计划：安排给大号放捣乱，但尚未实际访问
+    const plan1 = coop.adjustVisitPlanForAltCoop({ visits: [], stealCount: 0, helpCount: 0, badOnlyCount: 0 }, {
+        coop: cfg, friends, blacklist: new Set(), badActive: true, badBudget: 5, nowMs: now,
+    });
+    assert.equal(plan1.visits.length, 1);
+    assert.equal(plan1.visits[0].wantBad, true);
+
+    // 未调用 noteMasterBadVisited 时，1 分钟后再排计划仍可安排（没被提前扣冷却）
+    const plan2 = coop.adjustVisitPlanForAltCoop({ visits: [], stealCount: 0, helpCount: 0, badOnlyCount: 0 }, {
+        coop: cfg, friends, blacklist: new Set(), badActive: true, badBudget: 5, nowMs: now + 60_000,
+    });
+    assert.equal(plan2.visits.length, 1);
+    assert.equal(plan2.visits[0].wantBad, true);
+
+    // 实际拜访大号后记录冷却：10 分钟内不再安排
+    coop.noteMasterBadVisited(cfg, MASTER, now + 60_000);
+    const plan3 = coop.adjustVisitPlanForAltCoop({ visits: [], stealCount: 0, helpCount: 0, badOnlyCount: 0 }, {
+        coop: cfg, friends, blacklist: new Set(), badActive: true, badBudget: 5, nowMs: now + 5 * 60_000,
+    });
+    assert.equal(plan3.visits.length, 0);
+
+    // 冷却满 10 分钟后再次安排
+    const plan4 = coop.adjustVisitPlanForAltCoop({ visits: [], stealCount: 0, helpCount: 0, badOnlyCount: 0 }, {
+        coop: cfg, friends, blacklist: new Set(), badActive: true, badBudget: 5, nowMs: now + 60_000 + coop.MASTER_BAD_INTERVAL_MS,
+    });
+    assert.equal(plan4.visits.length, 1);
+    assert.equal(plan4.visits[0].wantBad, true);
+    coop.resetFnosAltCoopRuntime();
+});

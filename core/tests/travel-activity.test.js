@@ -331,7 +331,7 @@ test('初始道具已领取错误码 1049017 时静默跳过并继续出发', as
     assert.ok(!logs.some(m => m.includes('旅行检查失败')), logs.join('\n'));
 });
 
-test('旅行中跳过 PlaceItem，等到返程时间后再查', async () => {
+test('旅行中跳过 PlaceItem，10 分钟内节流，满 10 分钟后再次检测', async () => {
     reset();
     net.passState = 3;
     net.info = travelInfo({
@@ -349,10 +349,13 @@ test('旅行中跳过 PlaceItem，等到返程时间后再查', async () => {
     assert.equal(first.placed, false);
     assert.ok(!net.calls.some(c => c.method === 'PlaceItem'));
     net.calls = [];
-    const second = await travel.runTravelTick(firstAt + 31 * 60 * 1000);
-    assert.equal(second.skippedTravel, true);
-    assert.ok(net.calls.some(c => c.method === 'List'));
-    assert.ok(!net.calls.some(c => c.method === 'GetTravelInfo'), '未到返程时间不再查旅行状态');
+    const within10m = await travel.runTravelTick(firstAt + 5 * 60 * 1000);
+    assert.equal(within10m.placed, false);
+    assert.ok(!net.calls.some(c => c.method === 'GetTravelInfo'), '10 分钟内不重复查旅行状态');
+    net.calls = [];
+    const after10m = await travel.runTravelTick(firstAt + 10 * 60 * 1000);
+    assert.equal(after10m.skippedTravel, true);
+    assert.ok(net.calls.some(c => c.method === 'GetTravelInfo'), '满 10 分钟后再次检测旅行状态');
 });
 
 test('通行证有可领档位时 Operate operate_type=76 一键领取', async () => {
@@ -637,7 +640,7 @@ test('多只宠物：第一只未知状态时自动选后面的空闲宠物', as
     assert.equal(Number(req.pet_id), 90002);
 });
 
-test('自动出发指定宠物：空闲则派它；不可用时不改派其他宠物', async () => {
+test('自动出发优先狗：空闲则首先派优先狗；不可用时随机改派其他空闲狗', async () => {
     reset();
     net.info = travelInfo({ pets: { statuses: [{ pet_id: 90001, status: 0 }, { pet_id: 90031, status: 0 }] } });
     store.applyConfigSnapshot({ travelDepart: { petId: 90031 } }, { accountId: '7' });
@@ -650,9 +653,10 @@ test('自动出发指定宠物：空闲则派它；不可用时不改派其他�
     net.info = travelInfo({ pets: { statuses: [{ pet_id: 90001, status: 0 }, { pet_id: 90031, status: 7 }] } });
     store.applyConfigSnapshot({ travelDepart: { petId: 90031 } }, { accountId: '7' });
     result = await travel.runTravelTick(33e12, { force: true });
-    assert.equal(result.placed, false);
-    assert.ok(!net.calls.some(c => c.method === 'PlaceItem'));
-    assert.ok(logs.some(m => m.includes('不会改派其他宠物')), logs.join('\n'));
+    assert.equal(result.placed, true);
+    req = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.equal(Number(req.pet_id), 90001, '优先狗不可用时改派其他空闲狗');
+    assert.ok(logs.some(m => m.includes('随机改派')), logs.join('\n'));
     store.applyConfigSnapshot({ travelDepart: { petId: 0 } }, { accountId: '7' });
 });
 
@@ -675,7 +679,7 @@ test('狗狗能力静态表：6 只狗的速度与技能完整', () => {
     }
 });
 
-test('休息中宠物：自动出发跳过休息狗；指定休息狗时不改派；手动选休息狗给出剩余时间提示', async () => {
+test('休息中宠物：自动出发跳过休息狗；优先狗休息时随机改派其他空闲狗；全休息不派；手动选休息狗给出剩余时间提示', async () => {
     reset();
     net.info = travelInfo({
         pets: {
@@ -689,7 +693,7 @@ test('休息中宠物：自动出发跳过休息狗；指定休息狗时不改�
     let req = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
     assert.equal(Number(req.pet_id), 90031);
 
-    // 指定 90003（休息中）时不改派
+    // 优先狗 90003 休息中时随机改派其他空闲狗 90031
     reset();
     net.info = travelInfo({
         pets: {
@@ -699,9 +703,23 @@ test('休息中宠物：自动出发跳过休息狗；指定休息狗时不改�
     });
     store.applyConfigSnapshot({ travelDepart: { petId: 90003 } }, { accountId: '7' });
     res = await travel.runTravelTick(41e12, { force: true });
+    assert.equal(res.placed, true);
+    req = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.equal(Number(req.pet_id), 90031);
+    assert.ok(logs.some(m => m.includes('随机改派')), logs.join('\n'));
+
+    // 全部宠物均在休息中时不派并记日志
+    reset();
+    net.info = travelInfo({
+        pets: {
+            moods: [{ pet_id: 90003, value: clock.sec + 1800 }, { pet_id: 90031, value: clock.sec + 1200 }],
+            statuses: [{ pet_id: 90003, status: 0 }, { pet_id: 90031, status: 0 }],
+        },
+    });
+    res = await travel.runTravelTick(41.5e12, { force: true });
     assert.equal(res.placed, false);
     assert.ok(!net.calls.some(c => c.method === 'PlaceItem'));
-    assert.ok(logs.some(m => m.includes('休息中') && m.includes('30分钟')), logs.join('\n'));
+    assert.ok(logs.some(m => m.includes('所有宠物均在休息中')), logs.join('\n'));
     store.applyConfigSnapshot({ travelDepart: { petId: 0 } }, { accountId: '7' });
 
     // 手动选 90003（休息中）返回含剩余时间的中文提示
@@ -1661,22 +1679,23 @@ test('真实抓包：手动领取返程奖励发送空 ClaimSettle，返回奖�
     assert.equal(net.calls.filter(c => c.method === 'ClaimSettle').length, 1);
 });
 
-test('真实抓包：自动巡检领奖后，比熊犬休息中不会被派出；指定比熊犬时不改派并等到休息结束', async () => {
+test('真实抓包：自动巡检领奖后立即派出，比熊犬休息中作为优先狗时会随机改派其他空闲狗', async () => {
     captureSetup();
     store.applyConfigSnapshot({ travelAuto: true, travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 0 } }, { accountId: '7' });
     let tick = await travel.runTravelTick(95e12, { force: true });
     assert.equal(tick.claimedReturn, true);
     assert.equal(tick.placed, true, logs.join('\n'));
-    const place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    let place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
     assert.notEqual(Number(place.pet_id), 90031, '休息中的比熊犬不会被自动派出');
 
     captureSetup();
     store.applyConfigSnapshot({ travelAuto: true, travelDepart: { autoDepart: true, foodId: 0, gearId: -1, petId: 90031 } }, { accountId: '7' });
     tick = await travel.runTravelTick(96e12, { force: true });
     assert.equal(tick.claimedReturn, true);
-    assert.equal(tick.placed, false);
-    assert.ok(!net.calls.some(c => c.method === 'PlaceItem'));
-    assert.ok(logs.some(m => m.includes('比熊犬') && m.includes('休息中')), logs.join('\n'));
+    assert.equal(tick.placed, true, '优先狗比熊犬休息时应领奖后立即随机改派其他空闲狗');
+    place = types.PlaceItemRequest.decode(net.calls.find(c => c.method === 'PlaceItem').body);
+    assert.notEqual(Number(place.pet_id), 90031, '不会派出休息中的比熊犬');
+    assert.ok(logs.some(m => m.includes('随机改派')), logs.join('\n'));
 
     const manual = await travel.departTravelManually({ foodId: 8010011, gearId: 0, petId: 90031 });
     assert.equal(manual.departed, false);
@@ -1745,14 +1764,14 @@ function claimToIdleNoFood() {
     };
 }
 
-test('调度：定期检查间隔为 5 分钟', () => {
+test('调度：定期检查间隔为 10 分钟', () => {
     resetNew();
     schedFlags.idle = false; schedFlags.misc = false;
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'travel-activity.ts'), 'utf8');
-    assert.match(src, /const CHECK_INTERVAL_MS = 5 \* 60 \* 1000/);
+    assert.match(src, /const CHECK_INTERVAL_MS = 10 \* 60 \* 1000/);
     const sched = fakeScheduler();
     travel.startTravelAuto(sched, runExcl);
-    assert.equal(sched.tasks.get('travel_auto').delay, 5 * 60 * 1000);
+    assert.equal(sched.tasks.get('travel_auto').delay, 10 * 60 * 1000);
 });
 
 test('调度：返程提前唤醒在 5 分钟节流内也会执行，领返程奖励 → 自动买金币食物 → 出发', async () => {
@@ -1868,4 +1887,49 @@ test('调度：空闲静默时跳过且不安排补跑', async () => {
     assert.equal(net.calls.length, 0);
     assert.equal(sched.tasks.has('travel_auto_follow'), false);
     schedFlags.idle = false;
+});
+
+
+test('pickAutoDepartPet：优先狗空闲必选；休息随机选其他；无优先狗随机；全休息返回 0', () => {
+    const nowS = 1_800_000_000;
+    const infoAllIdle = {
+        pets: {
+            moods: [{ pet_id: 90001, value: 0 }, { pet_id: 90002, value: 0 }, { pet_id: 90031, value: 0 }],
+            statuses: [{ pet_id: 90001, status: 0 }, { pet_id: 90002, status: 0 }, { pet_id: 90031, status: 0 }],
+        },
+    };
+    // 优先狗空闲 → 无论 rand 返回什么都必选优先狗
+    assert.deepEqual(travel.pickAutoDepartPet(infoAllIdle, 90031, nowS, () => 0), { petId: 90031, fallbackFromPreferred: false, preferredReason: '' });
+    assert.deepEqual(travel.pickAutoDepartPet(infoAllIdle, 90031, nowS, () => 0.99), { petId: 90031, fallbackFromPreferred: false, preferredReason: '' });
+
+    // 优先狗休息 → 从其他空闲狗中随机选
+    const infoPrefResting = {
+        pets: {
+            moods: [{ pet_id: 90001, value: 0 }, { pet_id: 90002, value: 0 }, { pet_id: 90031, value: nowS + 600 }],
+            statuses: [{ pet_id: 90001, status: 0 }, { pet_id: 90002, status: 0 }, { pet_id: 90031, status: 0 }],
+        },
+    };
+    const fb0 = travel.pickAutoDepartPet(infoPrefResting, 90031, nowS, () => 0);
+    const fb1 = travel.pickAutoDepartPet(infoPrefResting, 90031, nowS, () => 0.9);
+    assert.equal(fb0.petId, 90001);
+    assert.equal(fb0.fallbackFromPreferred, true);
+    assert.equal(fb1.petId, 90002);
+    assert.equal(fb1.fallbackFromPreferred, true);
+
+    // 未指定优先狗 → 从所有空闲狗中随机选
+    assert.equal(travel.pickAutoDepartPet(infoAllIdle, 0, nowS, () => 0).petId, 90001);
+    assert.equal(travel.pickAutoDepartPet(infoAllIdle, 0, nowS, () => 0.5).petId, 90002);
+    assert.equal(travel.pickAutoDepartPet(infoAllIdle, 0, nowS, () => 0.9).petId, 90031);
+
+    // 全部休息 → 返回 0
+    const infoAllResting = {
+        pets: {
+            moods: [{ pet_id: 90001, value: nowS + 300 }, { pet_id: 90031, value: nowS + 600 }],
+            statuses: [{ pet_id: 90001, status: 0 }, { pet_id: 90031, status: 0 }],
+        },
+    };
+    assert.equal(travel.pickAutoDepartPet(infoAllResting, 90031, nowS, () => 0).petId, 0);
+
+    // normalizeTravelDepart 兼容 preferredPetId 别名
+    assert.equal(travel.normalizeTravelDepart({ preferredPetId: 90021 }).petId, 90021);
 });

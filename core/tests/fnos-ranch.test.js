@@ -381,3 +381,16 @@ test('2026-11-25 帮忙生产并入原有：旧 friendHelpProduce=true 且原有
     assert.match(raw, /"ranch_friend_produce": true/);
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+
+test('[Fix 4] prioritizeFriendsForFeed：小号补牧草时大号排最前，其余好友顺序不变', () => {
+    const fnosRanch = require('../dist/services/ranch/fnos-ranch');
+    const list = [{ gid: 11, name: 'A' }, { gid: 22, name: 'Master' }, { gid: 33, name: 'B' }];
+    assert.deepEqual(fnosRanch.prioritizeFriendsForFeed(list, 22).map(x => x.gid), [22, 11, 33]);
+    assert.deepEqual(fnosRanch.prioritizeFriendsForFeed(list, 0).map(x => x.gid), [11, 22, 33]);
+    assert.deepEqual(fnosRanch.prioritizeFriendsForFeed(list, 999).map(x => x.gid), [11, 22, 33]);
+
+    const autoSrc = fs.readFileSync(path.join(__dirname, '../src/services/ranch/automation.ts'), 'utf8');
+    assert.match(autoSrc, /statusDecides = \(\) => !wanted\('stroke'\) && !wanted\('putMosquito'\) && !fnosRanch\.friendExtrasEnabled\(\)/);
+    assert.match(autoSrc, /const miscRetryAt = miscWait && hasPendingRanchMisc \? lastCycleEndAt \+ 30_000 : Infinity/);
+});

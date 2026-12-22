@@ -51,7 +51,7 @@ const {
 const fnosTimetable = require('../fnos-timetable');
 const { buildFriendVisitPlan } = require('./visit-plan');
 // 2026.10.21.3 大小号协作：不偷大号、只给大号放捣乱
-const { getAltCoopSettings, adjustVisitPlanForAltCoop, getVisitOptionsForAltCoop } = require('./fnos-alt-coop');
+const { getAltCoopSettings, adjustVisitPlanForAltCoop, getVisitOptionsForAltCoop, noteMasterBadVisited } = require('./fnos-alt-coop');
 const { getFriendDogState, flushFriendPetCacheNow } = require('./pet-cache');
 
 // 延迟引用 pet-sync，它反向依赖本模块的 isFriendCheckRunning
@@ -588,6 +588,7 @@ export async function checkFriends(options: CheckFriendsOptions = {}): Promise<b
                         ignoreExpLimit,
                         ...altVisitOpts, // 大小号协作
                     });
+                    if (altVisitOpts.forceBad) noteMasterBadVisited(altCoop, target.gid);
                 }, { detached: true });
             } catch (e: any) {
                 if (isGatewayYieldError(e) || String(e.message).includes('stage=pending')) throw e;

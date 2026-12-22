@@ -18,7 +18,7 @@ const BATTLE_PASS_FALLBACK_ID = '2026122501';
 const BATTLE_PASS_CLAIM_OPERATE = 76;
 const INITIAL_ITEM_ALREADY_CLAIMED = 1049017;
 const UNLOCK_LEVEL = 30;
-const CHECK_INTERVAL_MS = 5 * 60 * 1000; // 2026-12-22 定期检查由 30 分钟缩短为 5 分钟
+const CHECK_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟定期检测一次
 const FIRST_TICK_DELAY_MS = 22 * 1000;
 const RETURN_SLACK_MS = 15 * 1000;
 const PLACE_SETTLE_MS = 2500;
@@ -151,14 +151,59 @@ function formatRemainSec(sec: number): string {
     return m > 0 ? `${h}小时${m}分钟` : `${h}小时`;
 }
 
-function idlePetId(info: any, serverSec: number = nowSec()): number {
+function idlePetIds(info: any, serverSec: number = nowSec()): number[] {
     const restMap = petRestEndMap(info);
-    const idle = petStatuses(info).find(row => {
-        if (row.pet_id <= 0 || row.status !== 0) return false;
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const row of petStatuses(info)) {
+        if (row.pet_id <= 0 || row.status !== 0 || seen.has(row.pet_id)) continue;
         const restEnd = restMap.get(row.pet_id) || 0;
-        return restEnd <= serverSec;
-    });
-    return idle ? idle.pet_id : 0;
+        if (restEnd <= serverSec) {
+            seen.add(row.pet_id);
+            out.push(row.pet_id);
+        }
+    }
+    return out;
+}
+
+function idlePetId(info: any, serverSec: number = nowSec()): number {
+    const list = idlePetIds(info, serverSec);
+    return list.length > 0 ? list[0] : 0;
+}
+
+/**
+ * 纯函数：川蜀纪行自动选狗逻辑。
+ * - 配置了优先狗（preferredPetId > 0）且当前空闲未休息 → 首先派优先狗；
+ * - 优先狗正在休息/不可派出（或未配置优先狗）→ 从当前其他所有空闲未休息的狗中随机选一只；
+ * - 全部不可派出 → 返回 petId = 0。
+ */
+function pickAutoDepartPet(
+    info: any,
+    preferredPetId: number,
+    serverSec: number = nowSec(),
+    rand: () => number = Math.random,
+): { petId: number; fallbackFromPreferred: boolean; preferredReason: string } {
+    const pref = num(preferredPetId);
+    const idle = idlePetIds(info, serverSec);
+    const pickRandom = (list: number[]): number => {
+        const r = Math.min(0.999999999, Math.max(0, Number(rand()) || 0));
+        return list[Math.floor(r * list.length)];
+    };
+    if (pref > 0) {
+        if (idle.includes(pref)) {
+            return { petId: pref, fallbackFromPreferred: false, preferredReason: '' };
+        }
+        const preferredReason = petUnavailableReason(info, pref, serverSec);
+        const others = idle.filter(id => id !== pref);
+        if (others.length > 0) {
+            return { petId: pickRandom(others), fallbackFromPreferred: true, preferredReason };
+        }
+        return { petId: 0, fallbackFromPreferred: false, preferredReason };
+    }
+    if (idle.length > 0) {
+        return { petId: pickRandom(idle), fallbackFromPreferred: false, preferredReason: '' };
+    }
+    return { petId: 0, fallbackFromPreferred: false, preferredReason: '' };
 }
 
 function earliestRestingEndSec(info: any, serverSec: number = nowSec()): number {
@@ -335,7 +380,8 @@ function normalizeTravelDepart(input: any, fallback: any = DEFAULT_TRAVEL_DEPART
     const src = input && typeof input === 'object' ? input : {};
     const foodId = toItemId(src.foodId, toItemId(base.foodId, 0));
     const gearId = toItemId(src.gearId, toItemId(base.gearId, -1));
-    const petId = toItemId(src.petId, toItemId(base.petId, 0));
+    const rawPetId = src.petId !== undefined && src.petId !== null ? src.petId : src.preferredPetId;
+    const petId = toItemId(rawPetId, toItemId(base.petId, 0));
     const rawMax = toItemId(src.inviteMaxCount, toItemId(base.inviteMaxCount, DEFAULT_TRAVEL_DEPART.inviteMaxCount));
     const inviteMaxCount = Math.max(1, Math.min(MAX_INVITE_COUNT_LIMIT, rawMax || DEFAULT_TRAVEL_DEPART.inviteMaxCount));
     return {
@@ -794,8 +840,8 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             result.skippedTravel = true;
             const returnAt = num(info?.pets?.return_at);
             const remainMs = returnAt > serverSec ? (returnAt - serverSec) * 1000 + RETURN_SLACK_MS : CHECK_INTERVAL_MS;
-            rt.travelNextAt = nowMs + remainMs;
-            scheduleTravelFollowUp(remainMs);
+            rt.travelNextAt = nowMs + Math.min(remainMs, CHECK_INTERVAL_MS);
+            if (remainMs < CHECK_INTERVAL_MS) scheduleTravelFollowUp(remainMs);
             return result;
         }
 
@@ -822,31 +868,15 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
             logOnce(`川蜀纪行：${choice.missing}，暂不自动出发`, { result: 'skip' });
             return result;
         }
-        let petId = 0;
-        if (departCfg.petId > 0) {
-            const reason = petUnavailableReason(info, departCfg.petId, serverSec);
-            if (reason) {
-                // 指定宠物不可用（含休息中）时不擅自换成别的宠物，等它空闲
-                logOnce(`川蜀纪行：自动出发指定的${reason}，暂不自动出发（不会改派其他宠物）`, { result: 'skip' });
-                const restEnd = petRestEndAt(info, departCfg.petId);
-                if (restEnd > serverSec) {
-                    const remainMs = (restEnd - serverSec) * 1000 + RETURN_SLACK_MS;
-                    rt.travelNextAt = nowMs + remainMs;
-                    scheduleTravelFollowUp(remainMs);
-                }
-                return result;
-            }
-            petId = departCfg.petId;
-        } else {
-            petId = idlePetId(info, serverSec);
-        }
+        const pickedPet = pickAutoDepartPet(info, departCfg.petId, serverSec);
+        const petId = pickedPet.petId;
         if (!petId) {
             const earliestRest = earliestRestingEndSec(info, serverSec);
             if (earliestRest > serverSec) {
                 logOnce(`川蜀纪行：所有宠物均在休息中（最快约 ${formatRemainSec(earliestRest - serverSec)}后可出发），暂不出发`, { result: 'skip' });
                 const remainMs = (earliestRest - serverSec) * 1000 + RETURN_SLACK_MS;
-                rt.travelNextAt = nowMs + remainMs;
-                scheduleTravelFollowUp(remainMs);
+                rt.travelNextAt = nowMs + Math.min(remainMs, CHECK_INTERVAL_MS);
+                if (remainMs < CHECK_INTERVAL_MS) scheduleTravelFollowUp(remainMs);
                 return result;
             }
             const unknown = petStatuses(info).filter(row => isUnknownPetStatus(row.status));
@@ -883,10 +913,13 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
         }
         result.placed = true;
         rt.lastLog = '';
+        const fallbackNote = pickedPet.fallbackFromPreferred
+            ? `（优先狗 ${petName(departCfg.petId)} 当前休息/不可派出，随机改派 ${petName(petId)}）`
+            : (departCfg.petId > 0 && petId === departCfg.petId ? `（优先狗 ${petName(petId)}）` : '');
         log(
             toyId > 0
-                ? `川蜀纪行：已放置食物 ${itemName(food.item_id)} 与玩具 ${itemName(toyId)}，宠物 ${petId} 出发旅行`
-                : `川蜀纪行：已放置食物 ${itemName(food.item_id)}（无可用玩具），宠物 ${petId} 出发旅行`,
+                ? `川蜀纪行：已放置食物 ${itemName(food.item_id)} 与玩具 ${itemName(toyId)}，宠物 ${petId} 出发旅行${fallbackNote}`
+                : `川蜀纪行：已放置食物 ${itemName(food.item_id)}（无可用玩具），宠物 ${petId} 出发旅行${fallbackNote}`,
             { result: 'ok' },
         );
         info = placed?.info || info;
@@ -907,8 +940,8 @@ async function runTravelTick(nowMs: number = Date.now(), options: { force?: bool
         } catch { /* ignore */ }
         if (returnAt > serverSec) {
             const remainMs = (returnAt - serverSec) * 1000 + RETURN_SLACK_MS;
-            rt.travelNextAt = nowMs + remainMs;
-            scheduleTravelFollowUp(remainMs);
+            rt.travelNextAt = nowMs + Math.min(remainMs, CHECK_INTERVAL_MS);
+            if (remainMs < CHECK_INTERVAL_MS) scheduleTravelFollowUp(remainMs);
         } else {
             rt.travelNextAt = nowMs + PLACE_SETTLE_MS;
             scheduleTravelFollowUp(PLACE_SETTLE_MS);
@@ -1863,6 +1896,9 @@ module.exports = {
     formatRemainSec,
     pickRandomInviteTargets,
     setInviteRandom,
+    CHECK_INTERVAL_MS,
+    idlePetIds,
+    pickAutoDepartPet,
     TRAVEL_SERVICE,
     BATTLE_PASS_FALLBACK_ID,
     BATTLE_PASS_CLAIM_OPERATE,

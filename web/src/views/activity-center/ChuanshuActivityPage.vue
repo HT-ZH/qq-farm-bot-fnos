@@ -338,7 +338,7 @@ const manualPetOptions = computed(() => travelPets.value.map(pet => {
 }))
 const autoPetOptions = computed(() => {
   const options: { label: string, value: number, disabled?: boolean }[] = [
-    { label: '自动选择空闲且未休息的宠物', value: 0 },
+    { label: '不指定（随机派空闲的狗）', value: 0 },
     ...travelPets.value.map(pet => {
       const abilityText = pet.ability?.summary ? `${pet.ability.summary}` : ''
       const statusPart = pet.available ? '' : ` · 当前${petStateLabel(pet)}`
@@ -742,7 +742,7 @@ onMounted(() => void load())
               <div class="chuanshu-depart__row">
                 <BaseSelect v-model="autoFoodId" label="自动出发携带食物" :options="autoFoodOptions" data-testid="travel-auto-food" />
                 <BaseSelect v-model="autoGearId" label="自动出发携带玩具" :options="autoGearOptions" data-testid="travel-auto-gear" />
-                <BaseSelect v-model="autoPetId" label="自动出发宠物" :options="autoPetOptions" data-testid="travel-auto-pet" />
+                <BaseSelect v-model="autoPetId" label="优先旅行的狗" :options="autoPetOptions" data-testid="travel-auto-pet" />
                 <BaseSelect v-model="inviteMaxCount" label="单次最多邀请人数" :options="inviteMaxOptions" data-testid="travel-invite-max" />
               </div>
               <div class="chuanshu-depart__subswitch" data-testid="travel-auto-invite">
@@ -750,7 +750,7 @@ onMounted(() => void load())
                 <BaseSwitch v-model="autoInvite" label="" />
               </div>
               <p class="chuanshu-muted">
-                指定宠物当前不可出发时，不会改派其他宠物，会记录日志并等它空闲后再出发。
+                每 10 分钟检测一次，返程后自动领奖并立刻派下一只出发；设置了「优先旅行的狗」时，优先狗空闲会首先派它，若它正在休息则随机派其他空闲的狗。
               </p>
               <p class="chuanshu-muted">
                 指定的食物或玩具用完时不会自动换成别的，会记录日志并等补充后再出发。

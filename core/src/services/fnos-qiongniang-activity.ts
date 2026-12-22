@@ -538,12 +538,21 @@ function startFnosQiongniang(scheduler: any, runExclusive: (name: string, fn: ()
     rt.lastLog = '';
     rt.nextAt = 0;
     rt.retryUntil = 0;
-    const skip = () => {
-        try { if (require('./fnos-quiet-priority').isFnosIdleActive()) return true; } catch { /* ignore */ }
+    const quietIdle = () => {
+        try { return !!require('./fnos-quiet-priority').isFnosIdleActive(); } catch { return false; }
+    };
+    const miscWait = () => {
         try { return !!require('./fnos-timetable').miscShouldWait(); } catch { return false; }
     };
-    // 定时回调本身已按 30 分钟节奏触发，传 force: true 避免与首次 22s 延迟触发相位错位而被跳过。
-    const tick = () => (skip() ? Promise.resolve(null) : runExclusive('fnos_qiongniang', () => runQiongniangTick(Date.now(), { force: true }))).catch(() => null);
+    // 定时回调本身已按 30 分钟节奏触发，传 force: true 避免与首次 22s 延迟触发相位错位而被跳过；撞上农忙时 30 秒后补跑。
+    const tick = () => {
+        if (quietIdle()) return Promise.resolve(null);
+        if (miscWait()) {
+            scheduler.setTimeoutTask('fnos_qiongniang_misc_retry', 30_000, tick);
+            return Promise.resolve(null);
+        }
+        return runExclusive('fnos_qiongniang', () => runQiongniangTick(Date.now(), { force: true })).catch(() => null);
+    };
     activeScheduler = scheduler;
     activeTick = tick;
     scheduler.setTimeoutTask('fnos_qiongniang_first', FIRST_TICK_DELAY_MS, tick);

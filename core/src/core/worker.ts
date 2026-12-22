@@ -819,7 +819,12 @@ function startBusinessLoops(): void {
 
 function runMysteryShopTick(): Promise<void> {
     if (!loginReady) return Promise.resolve();
-    if (fnosTimetable().miscShouldWait()) return Promise.resolve(); // 2026-11-17 神秘商店是杂项：本次跳过，下个间隔再查
+    if (fnosTimetable().miscShouldWait()) {
+        workerScheduler.setTimeoutTask('mystery_shop_misc_retry', 30_000, () => {
+            runExclusiveAutomationTask('mystery_shop', runMysteryShopTick).catch(() => null);
+        });
+        return Promise.resolve();
+    }
     // 空闲时只保留心跳：静默中不查神秘商店，静默结束后补查一次
     const fnosIdleUntil = fnosQuietPriority().getFnosIdleUntil();
     if (fnosIdleUntil > Date.now()) {

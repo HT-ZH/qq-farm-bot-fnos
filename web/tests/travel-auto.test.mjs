@@ -42,11 +42,13 @@ test('川蜀纪行详情页宠物旅行：手动出发、携带物品选择与�
   assert.doesNotMatch(detail, /github\.com/i)
 })
 
-test('宠物旅行：宠物列表、手动选择宠物与自动出发宠物', () => {
+test('宠物旅行：宠物列表、手动选择宠物与优先旅行的狗', () => {
   const detail = readFileSync(new URL('../src/views/activity-center/ChuanshuActivityPage.vue', import.meta.url), 'utf8')
   assert.match(detail, /data-testid="travel-pets"/)
   assert.match(detail, /data-testid="travel-manual-pet"/)
   assert.match(detail, /data-testid="travel-auto-pet"/)
+  assert.match(detail, /label="优先旅行的狗"/)
+  assert.match(detail, /每 10 分钟检测一次/)
   assert.match(detail, /petId: manualPetId\.value/)
   assert.match(detail, /petId: Number\(autoPetId\.value\) \|\| 0/)
 })
