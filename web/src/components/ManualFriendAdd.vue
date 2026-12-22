@@ -9,6 +9,7 @@ import api, { getApiErrorMessage } from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseTextarea from '@/components/ui/BaseTextarea.vue'
 import { useAccountStore } from '@/stores/account'
+import { gatewayPath } from '@/utils/gateway'
 
 interface ItemResult {
   ok: boolean
@@ -129,6 +130,7 @@ const previewKey = ref('')
 const job = ref<JobStatus | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let statusSeq = 0
+let exportCopiedTimer: ReturnType<typeof setTimeout> | null = null
 
 const lineCount = computed(() => text.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).length)
 const jobRunning = computed(() => !!job.value?.running)
@@ -221,6 +223,8 @@ onMounted(() => {
 onUnmounted(() => {
   statusSeq++
   stopPolling()
+  if (exportCopiedTimer)
+    clearTimeout(exportCopiedTimer)
 })
 
 function methodLabel(method: string) {
@@ -484,6 +488,51 @@ async function stopSending() {
     void fetchStatus()
   }
 }
+
+// 「获取微信群分享链接」说明：下载地址用构建时的网关前缀（飞牛包为 /app/qq-farm-bot/），本地开发为 /
+const exportScriptUrl = gatewayPath('/downloads/export-qqfarm-groups.sh')
+const exportBundleUrl = gatewayPath('/downloads/qqfarm-export-macos-arm64.tar.gz')
+
+const EXTRACT_CMD = 'tar -xzf ~/Downloads/qqfarm-export-macos-arm64.tar.gz -C ~ && chmod +x ~/qqfarm-export/qqfarm-export ~/qqfarm-export/export-qqfarm-groups.sh'
+const RUN_GROUPS_CMD = '~/qqfarm-export/export-qqfarm-groups.sh'
+const RUN_ARGS_CMD = '~/qqfarm-export/export-qqfarm-groups.sh "群名1" "群名2"'
+const RUN_OUT_CMD = 'OUT_FILE=~/Downloads/my-farm.txt sudo -E ~/qqfarm-export/export-qqfarm-groups.sh'
+
+const copiedCmd = ref('')
+
+async function copyCommand(cmd: string) {
+  let ok = false
+  try {
+    await navigator.clipboard.writeText(cmd)
+    ok = true
+  }
+  catch {
+    // 非安全上下文（如 http 访问）没有 clipboard API，退回到隐藏文本框复制
+    const ta = document.createElement('textarea')
+    ta.value = cmd
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    try {
+      ok = document.execCommand('copy')
+    }
+    catch {
+      ok = false
+    }
+    document.body.removeChild(ta)
+  }
+  copiedCmd.value = ok ? cmd : ''
+  if (exportCopiedTimer)
+    clearTimeout(exportCopiedTimer)
+  if (ok) {
+    exportCopiedTimer = setTimeout(() => {
+      copiedCmd.value = ''
+      exportCopiedTimer = null
+    }, 2000)
+  }
+}
 </script>
 
 <template>
@@ -530,6 +579,77 @@ async function stopSending() {
         <span v-if="importedFileName" class="manual-friend-add__filename" :title="importedFileName">{{ importedFileName }}</span>
       </div>
     </div>
+    <details class="manual-friend-add__export-guide">
+      <summary>获取微信群分享链接（macOS 导出脚本与运行方法）</summary>
+      <p class="manual-friend-add__hint">
+        在 Mac 上运行导出工具，从指定的微信群聊天记录里提取「QQ经典农场」小程序分享链接，跨群按 uid 去重后保存为 .txt，再回到这里导入即可批量发送好友申请。
+      </p>
+      <div class="manual-friend-add__row manual-friend-add__downloads">
+        <a
+          class="manual-friend-add__download"
+          :href="exportBundleUrl"
+          download="qqfarm-export-macos-arm64.tar.gz"
+        >下载完整工具包 qqfarm-export-macos-arm64.tar.gz（约 3.3 MB）</a>
+        <a
+          class="manual-friend-add__download"
+          :href="exportScriptUrl"
+          download="export-qqfarm-groups.sh"
+        >下载导出脚本 export-qqfarm-groups.sh</a>
+      </div>
+      <p class="manual-friend-add__hint manual-friend-add__detail">
+        完整工具包已包含 macOS Apple Silicon（arm64）主程序、导出脚本和 groups.txt 群名模板，解压后约 7.6 MB，推荐直接下载；单独的脚本需要和主程序放在同一目录才能使用。
+      </p>
+      <ol class="manual-friend-add__steps">
+        <li>
+          <strong>解压并赋权</strong>：在「终端」执行
+          <div class="manual-friend-add__cmd">
+            <code>{{ EXTRACT_CMD }}</code>
+            <button type="button" class="manual-friend-add__copy" @click="copyCommand(EXTRACT_CMD)">
+              {{ copiedCmd === EXTRACT_CMD ? '已复制' : '复制' }}
+            </button>
+          </div>
+        </li>
+        <li>
+          <strong>前置条件</strong>：Mac 已登录微信，且终端已开启「完全磁盘访问权限」（系统设置 → 隐私与安全性 → 完全磁盘访问权限）。
+        </li>
+        <li>
+          <strong>运行导出</strong>：
+          <ul class="manual-friend-add__substeps">
+            <li>
+              方式 A（推荐，多群配置）：用文本编辑器编辑 <code>~/qqfarm-export/groups.txt</code>（一行一个微信群名或群备注），然后运行
+              <div class="manual-friend-add__cmd">
+                <code>{{ RUN_GROUPS_CMD }}</code>
+                <button type="button" class="manual-friend-add__copy" @click="copyCommand(RUN_GROUPS_CMD)">
+                  {{ copiedCmd === RUN_GROUPS_CMD ? '已复制' : '复制' }}
+                </button>
+              </div>
+            </li>
+            <li>
+              方式 B（命令行传参，覆盖 groups.txt）：
+              <div class="manual-friend-add__cmd">
+                <code>{{ RUN_ARGS_CMD }}</code>
+                <button type="button" class="manual-friend-add__copy" @click="copyCommand(RUN_ARGS_CMD)">
+                  {{ copiedCmd === RUN_ARGS_CMD ? '已复制' : '复制' }}
+                </button>
+              </div>
+            </li>
+          </ul>
+          脚本会自动通过 <code>sudo -E</code> 提权（需要输入 Mac 登录密码）扫描微信内存，跨群按 <code>uid</code> 去重，默认输出到 <code>~/Downloads/qqfarm-share.txt</code>。如需自定义输出路径：
+          <div class="manual-friend-add__cmd">
+            <code>{{ RUN_OUT_CMD }}</code>
+            <button type="button" class="manual-friend-add__copy" @click="copyCommand(RUN_OUT_CMD)">
+              {{ copiedCmd === RUN_OUT_CMD ? '已复制' : '复制' }}
+            </button>
+          </div>
+        </li>
+        <li>
+          <strong>导入发送</strong>：点击上方「导入 .txt 文件」，选择 <code>qqfarm-share.txt</code>，即可自动过滤已有好友和已申请过的记录并在后台发送。
+        </li>
+      </ol>
+      <p class="manual-friend-add__hint manual-friend-add__detail">
+        仅支持 macOS Apple Silicon（arm64）；不修改微信、不安装插件，临时解密文件用完会自动删除。
+      </p>
+    </details>
     <div class="manual-friend-add__row">
       <label class="manual-friend-add__mode">
         方式
@@ -898,3 +1018,89 @@ async function stopSending() {
   color: #fbbf24;
 }
 </style>
+
+.manual-friend-add__export-guide {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-border, #e5e7eb);
+  border-radius: 8px;
+}
+
+.manual-friend-add__export-guide > summary {
+  font-size: 12px;
+}
+
+.manual-friend-add__downloads {
+  margin-top: 4px;
+}
+
+.manual-friend-add__download {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--ui-border, #d1d5db);
+  border-radius: 8px;
+  font-size: 12px;
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+.manual-friend-add__download:hover {
+  text-decoration: underline;
+}
+
+:global(.dark) .manual-friend-add__download {
+  color: #93c5fd;
+  border-color: #374151;
+}
+
+.manual-friend-add__steps {
+  margin: 6px 0;
+  padding-left: 20px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.manual-friend-add__steps > li {
+  margin-top: 4px;
+}
+
+.manual-friend-add__substeps {
+  margin: 2px 0 4px;
+  padding-left: 18px;
+}
+
+.manual-friend-add__cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.manual-friend-add__cmd code {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--ui-bg-muted, #f3f4f6);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+:global(.dark) .manual-friend-add__cmd code {
+  background: #111827;
+}
+
+.manual-friend-add__copy {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--ui-border, #d1d5db);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
