@@ -481,6 +481,318 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
     return summary;
 }
 
+
+const MAX_JOB_LINES = 5000;
+const MAX_JOB_RESULTS = 5000;
+const STOP_CHECK_INTERVAL_MS = 200;
+
+interface PendingJobItem {
+    parsed: ParsedLine;
+    gid: number;
+}
+
+interface ManualAddJob {
+    jobId: string;
+    running: boolean;
+    mode: ManualAddMode;
+    platform: 'wx' | 'qq';
+    startedAt: number;
+    finishedAt: number;
+    stopRequested: boolean;
+    inputLines: number;
+    validLines: number;
+    invalidLines: number;
+    duplicatesRemoved: number;
+    existingFriendCount: number;
+    friendListCount: number;
+    total: number;
+    processed: number;
+    okCount: number;
+    skippedCount: number;
+    failCount: number;
+    stopped: boolean;
+    done: boolean;
+    error: string;
+    results: ManualAddItemResult[];
+    resultsTruncated: boolean;
+    skippedExistingGids: number[];
+    invalidItems: Array<{ maskedInput: string; error: string }>;
+}
+
+interface JobOptions extends ManualAddOptions {
+    /** 实际发出请求之间的间隔，默认 2000ms（单测可调小） */
+    delayMs?: number;
+}
+
+let currentJob: ManualAddJob | null = null;
+let jobStarting = false;
+let jobSeq = 0;
+/** 当前任务等待间隔用的提前唤醒函数 */
+let wakeJobSleep: (() => void) | null = null;
+
+function snapshotJob(): any {
+    if (!currentJob) {
+        return {
+            hasJob: false,
+            jobId: '',
+            running: false,
+            mode: 'auto',
+            platform: isWxPlatform(CONFIG.platform) ? 'wx' : 'qq',
+            startedAt: 0,
+            finishedAt: 0,
+            stopRequested: false,
+            inputLines: 0,
+            validLines: 0,
+            invalidLines: 0,
+            duplicatesRemoved: 0,
+            existingFriendCount: 0,
+            friendListCount: 0,
+            total: 0,
+            processed: 0,
+            okCount: 0,
+            skippedCount: 0,
+            failCount: 0,
+            stopped: false,
+            done: false,
+            error: '',
+            results: [],
+            resultsTruncated: false,
+            skippedExistingGids: [],
+            invalidItems: [],
+        };
+    }
+    return {
+        hasJob: true,
+        ...currentJob,
+        results: currentJob.results.map(r => ({ ...r })),
+        skippedExistingGids: currentJob.skippedExistingGids.slice(),
+        invalidItems: currentJob.invalidItems.map(i => ({ ...i })),
+    };
+}
+
+function pushJobResult(job: ManualAddJob, result: ManualAddItemResult): void {
+    job.results.push(result);
+    if (job.results.length > MAX_JOB_RESULTS) {
+        job.results.splice(0, job.results.length - MAX_JOB_RESULTS);
+        job.resultsTruncated = true;
+    }
+}
+
+function jobLogSummary(job: ManualAddJob, phase: string): void {
+    log('好友', '手动加好友后台任务（' + job.mode + '）' + phase + '：待发送 ' + job.total + ' 条，已处理 ' + job.processed + ' 条，成功 ' + job.okCount + '，已是好友跳过 ' + job.skippedCount + '，失败 ' + job.failCount + (job.invalidLines ? '，无效 ' + job.invalidLines + ' 条' : '') + (job.error ? '；' + job.error : ''), {
+        module: 'friend',
+        event: '手动加好友后台任务',
+        result: job.error || job.failCount > 0 ? 'error' : 'ok',
+        jobId: job.jobId,
+        total: job.total,
+        processed: job.processed,
+        okCount: job.okCount,
+        skippedCount: job.skippedCount,
+        failCount: job.failCount,
+    });
+}
+
+function finishJob(job: ManualAddJob, phase: string): void {
+    if (job.done) return;
+    job.running = false;
+    job.done = true;
+    job.finishedAt = Date.now();
+    jobLogSummary(job, phase);
+}
+
+/** 可被停止请求提前唤醒的等待。 */
+function jobDelay(job: ManualAddJob, ms: number, sleepFn?: (ms: number) => Promise<void>): Promise<void> {
+    if (ms <= 0 || job.stopRequested) return Promise.resolve();
+    if (sleepFn) {
+        return Promise.resolve().then(() => sleepFn(ms)).catch(() => undefined);
+    }
+    return new Promise<void>((resolve) => {
+        let timer: NodeJS.Timeout | null = null;
+        let checker: NodeJS.Timeout | null = null;
+        const done = () => {
+            if (timer) clearTimeout(timer);
+            if (checker) clearInterval(checker);
+            if (wakeJobSleep === done) wakeJobSleep = null;
+            resolve();
+        };
+        timer = setTimeout(done, ms);
+        checker = setInterval(() => { if (job.stopRequested) done(); }, STOP_CHECK_INTERVAL_MS);
+        wakeJobSleep = done;
+    });
+}
+
+async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: boolean, delayMs: number, sleepFn?: (ms: number) => Promise<void>): Promise<void> {
+    try {
+        for (let i = 0; i < pending.length; i++) {
+            if (job.stopRequested) break;
+            if (i > 0) {
+                await jobDelay(job, delayMs, sleepFn);
+                if (job.stopRequested) break;
+            }
+            const item = pending[i];
+            let result: ManualAddItemResult;
+            try {
+                result = await processItem(item.parsed, job.mode, wx);
+            } catch (error: any) {
+                const choice = chooseMethod(item.parsed, job.mode, wx);
+                result = {
+                    ok: false,
+                    input: sanitizeInput(item.parsed),
+                    inputType: choice.inputType,
+                    method: choice.method,
+                    gid: item.gid,
+                    ...describeError(error),
+                };
+            }
+            pushJobResult(job, result);
+            job.processed++;
+            if (result.skipped) job.skippedCount++;
+            else if (result.ok) job.okCount++;
+            else job.failCount++;
+        }
+        if (job.stopRequested && job.processed < job.total) {
+            job.stopped = true;
+            finishJob(job, '已停止');
+        } else {
+            if (job.stopRequested) job.stopped = true;
+            finishJob(job, job.stopped ? '已停止' : '已完成');
+        }
+    } catch (error: any) {
+        job.error = '后台任务异常：' + String(error?.message || error || '未知错误');
+        finishJob(job, '异常结束');
+    }
+}
+
+/**
+ * 启动后台异步加好友任务：解析、去重、过滤当前账号已是好友的 GID 后，立即返回任务快照，
+ * 剩余条目在账号工作进程内按间隔逐条发送，关闭网页或切换菜单都不会中断。
+ * @param payload { text?: string, lines?: string[], mode?: 'auto'|'share_link'|'gid' }，最多 5000 行
+ */
+async function startManualAddFriendsJob(payload: any = {}, options: JobOptions = {}): Promise<any> {
+    const runningError = () => ({
+        ok: false,
+        code: 'JOB_RUNNING',
+        error: '当前已有加好友后台任务正在执行，请等待完成或先停止',
+        job: snapshotJob(),
+    });
+    if (currentJob?.running || jobStarting) return runningError();
+    jobStarting = true;
+    try {
+        const mode = normalizeMode(payload?.mode);
+        const wx = isWxPlatform(options.platform ?? CONFIG.platform);
+        const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
+        if (rawLines.length === 0) {
+            return { ok: false, code: 'INVALID_INPUT', error: '请输入或导入至少一行 GID 或分享链接', job: snapshotJob() };
+        }
+        if (rawLines.length > MAX_JOB_LINES) {
+            return { ok: false, code: 'INVALID_INPUT', error: '一次最多处理 ' + MAX_JOB_LINES + ' 行（本次 ' + rawLines.length + ' 行）', job: snapshotJob() };
+        }
+
+        const items = parseAndDedupe(rawLines);
+        const existing = await loadExistingFriendGids(options.getAllFriendsFn);
+        if (!existing.checked) {
+            return {
+                ok: false,
+                code: 'FRIEND_LIST_UNAVAILABLE',
+                error: (existing.error || '未能确认当前账号好友列表') + '，为避免重复申请，未启动后台任务',
+                job: snapshotJob(),
+            };
+        }
+
+        const pending: PendingJobItem[] = [];
+        const skippedExistingGids: number[] = [];
+        const invalidItems: Array<{ maskedInput: string; error: string }> = [];
+        let validLines = 0;
+        for (const parsed of items) {
+            const choice = chooseMethod(parsed, mode, wx);
+            const gidText = parsed.pureGid || parsed.uid;
+            const gid = gidText ? Number(gidText) : 0;
+            if (choice.error || gid <= 0) {
+                invalidItems.push({ maskedInput: sanitizeInput(parsed), error: choice.error || '未找到有效的 GID / uid' });
+                continue;
+            }
+            validLines++;
+            if (existing.gids.has(gid)) {
+                skippedExistingGids.push(gid);
+                continue;
+            }
+            pending.push({ parsed, gid });
+        }
+
+        jobSeq++;
+        const now = Date.now();
+        const job: ManualAddJob = {
+            jobId: 'manual-add-' + now + '-' + jobSeq,
+            running: pending.length > 0,
+            mode,
+            platform: wx ? 'wx' : 'qq',
+            startedAt: now,
+            finishedAt: 0,
+            stopRequested: false,
+            inputLines: rawLines.length,
+            validLines,
+            invalidLines: invalidItems.length,
+            duplicatesRemoved: rawLines.length - items.length,
+            existingFriendCount: skippedExistingGids.length,
+            friendListCount: existing.count,
+            total: pending.length,
+            processed: 0,
+            okCount: 0,
+            skippedCount: skippedExistingGids.length,
+            failCount: 0,
+            stopped: false,
+            done: pending.length === 0,
+            error: '',
+            results: [],
+            resultsTruncated: false,
+            skippedExistingGids,
+            invalidItems: invalidItems.slice(0, 50),
+        };
+        currentJob = job;
+
+        if (pending.length === 0) {
+            job.finishedAt = now;
+            jobLogSummary(job, '无需发送');
+            return { ok: true, ...snapshotJob() };
+        }
+
+        const delayRaw = Number(options.delayMs);
+        const delayMs = options.delayMs !== undefined && Number.isFinite(delayRaw) && delayRaw >= 0 ? delayRaw : ITEM_DELAY_MS;
+        jobLogSummary(job, '已启动');
+        // 脱离当前请求异步执行；runJobLoop 内部已兜底捕获异常
+        setImmediate(() => {
+            void runJobLoop(job, pending, wx, delayMs, options.sleepFn).catch((error: any) => {
+                job.error = '后台任务异常：' + String(error?.message || error || '未知错误');
+                finishJob(job, '异常结束');
+            });
+        });
+        return { ok: true, ...snapshotJob() };
+    } finally {
+        jobStarting = false;
+    }
+}
+
+/** 查询当前账号后台加好友任务状态（只读副本）。 */
+function getManualAddFriendsJobStatus(): any {
+    return snapshotJob();
+}
+
+/** 请求停止后台加好友任务：当前条目处理完后停止，等待间隔中会提前唤醒。 */
+function stopManualAddFriendsJob(reason?: string): any {
+    const job = currentJob;
+    if (job && job.running && !job.stopRequested) {
+        job.stopRequested = true;
+        if (wakeJobSleep) wakeJobSleep();
+        log('好友', '手动加好友后台任务收到停止请求' + (reason ? '（' + reason + '）' : '') + '：已处理 ' + job.processed + ' / ' + job.total, {
+            module: 'friend',
+            event: '手动加好友后台任务',
+            result: 'ok',
+            jobId: job.jobId,
+        });
+    }
+    return snapshotJob();
+}
+
 module.exports = {
     MAX_LINES_PER_REQUEST,
     MAX_PREVIEW_LINES,
@@ -494,4 +806,8 @@ module.exports = {
     manualAddFriends,
     previewManualAddFriends,
     loadExistingFriendGids,
+    MAX_JOB_LINES,
+    startManualAddFriendsJob,
+    getManualAddFriendsJobStatus,
+    stopManualAddFriendsJob,
 };

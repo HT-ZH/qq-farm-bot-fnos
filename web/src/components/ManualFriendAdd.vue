@@ -1,8 +1,10 @@
 <script setup lang="ts">
 // 好友页「手动加好友」：在当前已登录账号上直接触发，无需重新登录。默认收起。
-// 支持直接导入微信群导出的 .txt；导入后先预览：解析、去重、过滤当前账号已是好友的 GID，再分批发送。
+// 支持直接导入微信群导出的 .txt；导入后可先预览：解析、去重、过滤当前账号已是好友的 GID。
+// 「开始发送」把全部内容一次性交给后端，由账号工作进程在后台异步逐条发送：
+// 关闭页面、刷新或切换菜单都不会中断；重新进入页面会自动恢复进度与结果。
 import { storeToRefs } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import api, { getApiErrorMessage } from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseTextarea from '@/components/ui/BaseTextarea.vue'
@@ -50,6 +52,35 @@ interface PreviewData {
   error?: string
 }
 
+interface JobStatus {
+  hasJob: boolean
+  jobId: string
+  running: boolean
+  mode: string
+  platform: string
+  startedAt: number
+  finishedAt: number
+  stopRequested: boolean
+  inputLines: number
+  validLines: number
+  invalidLines: number
+  duplicatesRemoved: number
+  existingFriendCount: number
+  friendListCount: number
+  total: number
+  processed: number
+  okCount: number
+  skippedCount: number
+  failCount: number
+  stopped: boolean
+  done: boolean
+  error?: string
+  results: ItemResult[]
+  resultsTruncated?: boolean
+  skippedExistingGids?: number[]
+  invalidItems?: Array<{ maskedInput: string, error: string }>
+}
+
 const props = defineProps<{ disabled?: boolean }>()
 
 const accountStore = useAccountStore()
@@ -60,8 +91,8 @@ const isWxAccount = computed(() => {
   return platform === 'wx' || platform === 'wechat'
 })
 
-const BATCH_SIZE = 20
-const MAX_PREVIEW_LINES = 5000
+const MAX_LINES = 5000
+const POLL_INTERVAL_MS = 2000
 
 const text = ref('')
 const mode = ref<'auto' | 'share_link' | 'gid'>('auto')
@@ -69,20 +100,24 @@ const importedFileName = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 
 const previewing = ref(false)
-const sending = ref(false)
-const stopRequested = ref(false)
+const starting = ref(false)
+const stopping = ref(false)
 const errorText = ref('')
 const infoText = ref('')
 
-// 预览结果与生成它时的输入快照；输入或账号变化后即失效，发送前会重新预览
+// 预览结果与生成它时的输入快照；输入或账号变化后即失效
 const preview = ref<PreviewData | null>(null)
 const previewKey = ref('')
 
-const results = ref<ItemResult[]>([])
-const progress = ref({ processed: 0, total: 0, ok: 0, skipped: 0, fail: 0, stopped: false, done: false })
+// 后端后台任务状态
+const job = ref<JobStatus | null>(null)
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let statusSeq = 0
 
 const lineCount = computed(() => text.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).length)
-const busy = computed(() => previewing.value || sending.value)
+const jobRunning = computed(() => !!job.value?.running)
+const busy = computed(() => previewing.value || starting.value || jobRunning.value)
+const hasJob = computed(() => !!job.value?.hasJob)
 
 function currentKey() {
   return [String(currentAccountId.value ?? ''), mode.value, text.value].join('|')
@@ -91,12 +126,71 @@ function currentKey() {
 const previewFresh = computed(() => !!preview.value && preview.value.friendListChecked && previewKey.value === currentKey())
 
 watch([text, mode, currentAccountId], () => {
-  if (sending.value)
-    return
   if (preview.value && previewKey.value !== currentKey()) {
     preview.value = null
     previewKey.value = ''
   }
+})
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startPolling() {
+  if (pollTimer)
+    return
+  pollTimer = setInterval(() => {
+    void fetchStatus()
+  }, POLL_INTERVAL_MS)
+}
+
+function applyJob(data: JobStatus | null | undefined) {
+  if (!data)
+    return
+  job.value = data
+  if (data.running)
+    startPolling()
+  else
+    stopPolling()
+}
+
+async function fetchStatus() {
+  const accountId = currentAccountId.value
+  if (!accountId)
+    return
+  const seq = ++statusSeq
+  try {
+    const res = await api.get('/api/friends/manual-add/status', accountHeaders())
+    if (seq !== statusSeq || String(currentAccountId.value ?? '') !== String(accountId))
+      return
+    const payload = res.data || {}
+    if (payload.ok !== false && payload.data)
+      applyJob(payload.data)
+  }
+  catch {
+    // 账号未连接或网络抖动时保留上一次状态，下次轮询再试
+  }
+}
+
+watch(currentAccountId, () => {
+  statusSeq++
+  stopPolling()
+  job.value = null
+  errorText.value = ''
+  infoText.value = ''
+  void fetchStatus()
+})
+
+onMounted(() => {
+  void fetchStatus()
+})
+
+onUnmounted(() => {
+  statusSeq++
+  stopPolling()
 })
 
 function methodLabel(method: string) {
@@ -134,6 +228,38 @@ function resultState(r: ItemResult) {
   return r.ok ? '成功' : '失败'
 }
 
+function formatTime(ts: number) {
+  if (!ts)
+    return ''
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return [pad(d.getHours()), pad(d.getMinutes()), pad(d.getSeconds())].join(':')
+}
+
+const jobStateText = computed(() => {
+  const j = job.value
+  if (!j || !j.hasJob)
+    return ''
+  if (j.running)
+    return j.stopRequested ? '正在停止…' : '后台发送中…'
+  if (j.error)
+    return '异常结束'
+  if (j.stopped)
+    return '已停止'
+  if (j.done)
+    return j.total === 0 ? '已完成（没有需要发送的条目）' : '已完成'
+  return ''
+})
+
+const headerBadge = computed(() => {
+  const j = job.value
+  if (!j || !j.hasJob)
+    return ''
+  if (j.running)
+    return ['后台发送中', j.processed + '/' + j.total].join(' ')
+  return ''
+})
+
 function accountHeaders() {
   return { headers: { 'x-account-id': String(currentAccountId.value) }, skipErrorToast: true } as any
 }
@@ -154,14 +280,12 @@ async function onFileChange(event: Event) {
     const content = await file.text()
     text.value = content.replace(/^\uFEFF/, '')
     importedFileName.value = file.name
-    results.value = []
-    progress.value = { processed: 0, total: 0, ok: 0, skipped: 0, fail: 0, stopped: false, done: false }
     if (lineCount.value === 0) {
       errorText.value = '文件里没有可导入的内容'
       return
     }
-    if (lineCount.value > MAX_PREVIEW_LINES) {
-      errorText.value = ['一次最多导入', MAX_PREVIEW_LINES, '行（当前', lineCount.value, '行）'].join(' ')
+    if (lineCount.value > MAX_LINES) {
+      errorText.value = ['一次最多导入', MAX_LINES, '行（当前', lineCount.value, '行）'].join(' ')
       return
     }
     infoText.value = ['已导入', file.name, '（', lineCount.value, ' 行）'].join(' ')
@@ -172,9 +296,7 @@ async function onFileChange(event: Event) {
   }
 }
 
-/** 调预览接口：解析、去重、过滤已是好友。返回是否成功拿到可信的待发送列表。 */
-async function runPreview(): Promise<boolean> {
-  errorText.value = ''
+function checkInput(): boolean {
   if (!currentAccountId.value) {
     errorText.value = '请先选择账号'
     return false
@@ -183,10 +305,18 @@ async function runPreview(): Promise<boolean> {
     errorText.value = '请粘贴或导入至少一行 GID 或分享链接'
     return false
   }
-  if (lineCount.value > MAX_PREVIEW_LINES) {
-    errorText.value = ['一次最多导入', MAX_PREVIEW_LINES, '行（当前', lineCount.value, '行）'].join(' ')
+  if (lineCount.value > MAX_LINES) {
+    errorText.value = ['一次最多导入', MAX_LINES, '行（当前', lineCount.value, '行）'].join(' ')
     return false
   }
+  return true
+}
+
+/** 调预览接口：解析、去重、过滤已是好友。 */
+async function runPreview(): Promise<boolean> {
+  errorText.value = ''
+  if (!checkInput())
+    return false
   const key = currentKey()
   previewing.value = true
   try {
@@ -199,7 +329,7 @@ async function runPreview(): Promise<boolean> {
     if (payload.ok === false || !data || !data.friendListChecked) {
       preview.value = data || null
       previewKey.value = ''
-      errorText.value = getApiErrorMessage(payload, '检测已有好友失败，未发送')
+      errorText.value = getApiErrorMessage(payload, '检测已有好友失败')
       return false
     }
     preview.value = data
@@ -210,7 +340,7 @@ async function runPreview(): Promise<boolean> {
     const data = error?.response?.data?.data
     preview.value = data || null
     previewKey.value = ''
-    errorText.value = getApiErrorMessage(error, '检测已有好友失败，未发送')
+    errorText.value = getApiErrorMessage(error, '检测已有好友失败')
     return false
   }
   finally {
@@ -218,126 +348,84 @@ async function runPreview(): Promise<boolean> {
   }
 }
 
-function stopSending() {
-  stopRequested.value = true
-}
-
+/** 开始发送：全部内容一次性提交给后端，后端过滤已有好友后在后台异步发送。 */
 async function startSend() {
   errorText.value = ''
   infoText.value = ''
-  if (!currentAccountId.value) {
-    errorText.value = '请先选择账号'
+  if (!checkInput())
+    return
+  if (jobRunning.value) {
+    errorText.value = '当前已有加好友后台任务正在执行，请等待完成或先停止'
     return
   }
-  // 发送前必须先过滤已有好友：没有最新预览就先自动预览
-  if (!previewFresh.value) {
-    const ok = await runPreview()
-    if (!ok)
-      return
-  }
-  const data = preview.value
-  if (!data || !data.friendListChecked) {
-    errorText.value = '未能确认当前账号好友列表，已停止发送'
-    return
-  }
-  const items = data.pendingItems.slice()
-  results.value = []
-  progress.value = { processed: 0, total: items.length, ok: 0, skipped: 0, fail: 0, stopped: false, done: false }
-  if (items.length === 0) {
-    progress.value.done = true
-    infoText.value = '没有需要发送的条目（已是好友或无效的都已过滤）'
-    return
-  }
-
-  sending.value = true
-  stopRequested.value = false
-  const accountId = String(currentAccountId.value)
+  starting.value = true
+  statusSeq++
   try {
-    for (let i = 0; i < items.length; i += BATCH_SIZE) {
-      if (stopRequested.value) {
-        progress.value.stopped = true
-        break
-      }
-      const chunk = items.slice(i, i + BATCH_SIZE)
-      try {
-        const res = await api.post('/api/friends/manual-add', { lines: chunk.map(it => it.raw), mode: mode.value }, {
-          headers: { 'x-account-id': accountId },
-          timeout: 260000,
-          skipErrorToast: true,
-        } as any)
-        const payload = res.data || {}
-        const batch = payload.data
-        if (batch && Array.isArray(batch.results) && batch.results.length > 0) {
-          appendBatch(batch.results)
-        }
-        else {
-          markChunkFailed(chunk, getApiErrorMessage(payload, '加好友失败'))
-        }
-        if (batch?.friendListChecked === false) {
-          // 后端无法核对好友列表，整批未发送：停止后续批次
-          errorText.value = batch.error || payload.error || '未能确认当前账号好友列表，已停止发送'
-          progress.value.stopped = true
-          break
-        }
-      }
-      catch (error: any) {
-        const batch = error?.response?.data?.data
-        if (batch && Array.isArray(batch.results) && batch.results.length > 0) {
-          appendBatch(batch.results)
-        }
-        else {
-          markChunkFailed(chunk, getApiErrorMessage(error, '加好友失败'))
-        }
-        if (batch?.friendListChecked === false) {
-          errorText.value = batch.error || getApiErrorMessage(error, '未能确认当前账号好友列表，已停止发送')
-          progress.value.stopped = true
-          break
-        }
-      }
+    const res = await api.post('/api/friends/manual-add/start', { text: text.value, mode: mode.value }, {
+      ...accountHeaders(),
+      timeout: 70000,
+    })
+    const payload = res.data || {}
+    if (payload.ok === false || !payload.data) {
+      errorText.value = getApiErrorMessage(payload, '启动后台加好友任务失败')
+      return
     }
-  }
-  finally {
-    sending.value = false
-    progress.value.done = true
-    // 发送后好友关系可能变化，下次发送前重新预览
+    applyJob(payload.data)
+    if (payload.data.running)
+      infoText.value = '已提交后台发送，关闭页面或切换菜单不会中断'
+    else if (payload.data.done && payload.data.total === 0)
+      infoText.value = '没有需要发送的条目（已是好友或无效的都已过滤）'
+    // 发送后好友关系可能变化，下次预览重新检测
     previewKey.value = ''
   }
-}
-
-function appendBatch(batchResults: ItemResult[]) {
-  results.value = results.value.concat(batchResults)
-  for (const r of batchResults) {
-    progress.value.processed++
-    if (r.skipped)
-      progress.value.skipped++
-    else if (r.ok)
-      progress.value.ok++
-    else
-      progress.value.fail++
+  catch (error: any) {
+    const resp = error?.response
+    if (resp?.status === 409 && resp?.data?.data)
+      applyJob(resp.data.data)
+    errorText.value = getApiErrorMessage(error, '启动后台加好友任务失败')
+    if (resp?.status !== 409)
+      void fetchStatus()
+  }
+  finally {
+    starting.value = false
   }
 }
 
-function markChunkFailed(chunk: PendingItem[], message: string) {
-  appendBatch(chunk.map(it => ({
-    ok: false,
-    input: it.maskedInput,
-    inputType: it.inputType,
-    method: it.method,
-    gid: it.gid,
-    error: message,
-  })))
+async function stopSending() {
+  if (!currentAccountId.value)
+    return
+  stopping.value = true
+  try {
+    const res = await api.post('/api/friends/manual-add/stop', {}, accountHeaders())
+    const payload = res.data || {}
+    if (payload.data)
+      applyJob(payload.data)
+  }
+  catch (error: any) {
+    errorText.value = getApiErrorMessage(error, '停止失败')
+  }
+  finally {
+    stopping.value = false
+    void fetchStatus()
+  }
 }
 </script>
 
 <template>
   <details class="manual-friend-add">
-    <summary>手动加好友（导入 .txt / 分享链接 / GID）</summary>
+    <summary>
+      手动加好友（导入 .txt / 分享链接 / GID）
+      <span v-if="headerBadge" class="manual-friend-add__badge">{{ headerBadge }}</span>
+    </summary>
     <p class="manual-friend-add__hint">
       在当前已登录账号上直接发送好友申请，不需要重新登录。可直接导入微信群导出的 .txt，或每行粘贴一条：微信分享参数
-      <code>?uid=…&amp;openid=…</code> 或纯数字 GID。导入后会先自动去重，并过滤当前账号已是好友的 GID；发送时每批 {{ BATCH_SIZE }} 条，多条之间间隔 2 秒。
+      <code>?uid=…&amp;openid=…</code> 或纯数字 GID。开始发送时后端会自动去重，并过滤当前账号已是好友的 GID，然后逐条发送，多条之间间隔 2 秒。
       <template v-if="!isWxAccount">
         当前是 QQ 账号，分享链接会自动改用其中的 uid 按 GID 申请。
       </template>
+    </p>
+    <p class="manual-friend-add__hint manual-friend-add__bg-hint">
+      任务在后台异步执行，关闭页面或切换菜单不会中断，随时回来可查看进度或停止。
     </p>
     <div class="manual-friend-add__input-row">
       <BaseTextarea
@@ -388,20 +476,20 @@ function markChunkFailed(chunk: PendingItem[], message: string) {
       <BaseButton
         variant="primary"
         size="sm"
-        :loading="sending"
-        :disabled="busy || props.disabled || !currentAccountId || lineCount === 0 || (previewFresh && preview!.pendingItems.length === 0)"
+        :loading="starting"
+        :disabled="busy || props.disabled || !currentAccountId || lineCount === 0 || (previewFresh && preview!.pendingCount === 0)"
         @click="startSend"
       >
-        开始发送{{ previewFresh ? '（' + preview!.pendingItems.length + ' 条）' : '' }}
+        开始发送{{ previewFresh ? '（' + preview!.pendingCount + ' 条）' : '' }}
       </BaseButton>
       <BaseButton
-        v-if="sending"
+        v-if="jobRunning"
         variant="danger"
         size="sm"
-        :disabled="stopRequested"
+        :disabled="stopping || !!job?.stopRequested"
         @click="stopSending"
       >
-        {{ stopRequested ? '正在停止…' : '停止' }}
+        {{ job?.stopRequested ? '正在停止…' : '停止' }}
       </BaseButton>
     </div>
     <p v-if="infoText" class="manual-friend-add__result">
@@ -412,14 +500,14 @@ function markChunkFailed(chunk: PendingItem[], message: string) {
     </p>
     <div v-if="preview" class="manual-friend-add__summary">
       <p class="manual-friend-add__bar" :class="{ 'is-stale': !previewFresh && preview.friendListChecked }">
-        共 {{ preview.inputLines }} 行 · 去重 {{ preview.duplicatesRemoved }} 条 · 已是好友已过滤 {{ preview.existingFriendCount }} 条 · 待发送 {{ preview.pendingCount }} 条<template v-if="preview.invalidLines">
+        检测结果：共 {{ preview.inputLines }} 行 · 去重 {{ preview.duplicatesRemoved }} 条 · 已是好友已过滤 {{ preview.existingFriendCount }} 条 · 待发送 {{ preview.pendingCount }} 条<template v-if="preview.invalidLines">
           · 无效 {{ preview.invalidLines }} 条
         </template>
         <template v-if="preview.friendListChecked">
           （当前好友 {{ preview.friendListCount }} 位）
         </template>
         <template v-if="!previewFresh && preview.friendListChecked">
-          · 内容已变更，发送前会重新检测
+          · 内容已变更，开始发送时会按新内容重新检测
         </template>
       </p>
       <p v-if="!preview.friendListChecked" class="manual-friend-add__result is-error">
@@ -445,24 +533,50 @@ function markChunkFailed(chunk: PendingItem[], message: string) {
         </ul>
       </details>
     </div>
-    <div v-if="progress.total > 0 || results.length" class="manual-friend-add__summary">
-      <p class="manual-friend-add__result">
-        已处理 {{ progress.processed }} / {{ progress.total }}，成功 {{ progress.ok }}，跳过 {{ progress.skipped }}，失败 {{ progress.fail }}<template v-if="sending">
-          ，发送中…
-        </template><template v-else-if="progress.stopped">
-          ，已停止
-        </template><template v-else-if="progress.done">
-          ，已完成
-        </template>
+    <div v-if="hasJob && job" class="manual-friend-add__summary">
+      <p class="manual-friend-add__bar">
+        后台任务：共 {{ job.inputLines }} 行 · 去重 {{ job.duplicatesRemoved }} 条 · 已是好友已过滤 {{ job.existingFriendCount }} 条<template v-if="job.invalidLines">
+          · 无效 {{ job.invalidLines }} 条
+        </template> · 待发送 {{ job.total }} 条
       </p>
-      <ul class="manual-friend-add__list">
-        <li v-for="(r, idx) in results" :key="idx" :class="r.skipped ? 'is-skip' : (r.ok ? 'is-ok' : 'is-error')">
+      <p class="manual-friend-add__result">
+        已处理 {{ job.processed }} / {{ job.total }}，成功 {{ job.okCount }}，失败 {{ job.failCount }}，{{ jobStateText }}
+        <span v-if="job.startedAt" class="manual-friend-add__detail">
+          （开始 {{ formatTime(job.startedAt) }}<template v-if="job.finishedAt">，结束 {{ formatTime(job.finishedAt) }}</template>）
+        </span>
+      </p>
+      <p v-if="job.error" class="manual-friend-add__result is-error">
+        {{ job.error }}
+      </p>
+      <p v-if="job.resultsTruncated" class="manual-friend-add__result manual-friend-add__detail">
+        结果较多，仅显示最近的部分条目。
+      </p>
+      <ul v-if="job.results.length" class="manual-friend-add__list">
+        <li v-for="(r, idx) in job.results" :key="idx" :class="r.skipped ? 'is-skip' : (r.ok ? 'is-ok' : 'is-error')">
           <span class="manual-friend-add__gid">{{ r.gid || r.input }}</span>
           <span class="manual-friend-add__method">{{ methodLabel(r.method) }}</span>
           <span>{{ resultState(r) }}</span>
           <span v-if="detailText(r)" class="manual-friend-add__detail">{{ detailText(r) }}</span>
         </li>
       </ul>
+      <details v-if="job.skippedExistingGids && job.skippedExistingGids.length" class="manual-friend-add__pending">
+        <summary>查看已是好友而跳过的 GID（{{ job.skippedExistingGids.length }}）</summary>
+        <ul class="manual-friend-add__list">
+          <li v-for="gid in job.skippedExistingGids" :key="gid" class="is-skip">
+            <span class="manual-friend-add__gid">{{ gid }}</span>
+            <span class="manual-friend-add__detail">已是好友，已跳过</span>
+          </li>
+        </ul>
+      </details>
+      <details v-if="job.invalidItems && job.invalidItems.length" class="manual-friend-add__pending">
+        <summary>查看无效行（{{ job.invalidLines }}）</summary>
+        <ul class="manual-friend-add__list">
+          <li v-for="(it, idx) in job.invalidItems" :key="idx" class="is-error">
+            <span class="manual-friend-add__gid">{{ it.maskedInput }}</span>
+            <span class="manual-friend-add__detail">{{ it.error }}</span>
+          </li>
+        </ul>
+      </details>
     </div>
   </details>
 </template>
@@ -487,11 +601,30 @@ function markChunkFailed(chunk: PendingItem[], message: string) {
   user-select: none;
 }
 
+.manual-friend-add__badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 12px;
+}
+
+:global(.dark) .manual-friend-add__badge {
+  background: #1e3a8a;
+  color: #bfdbfe;
+}
+
 .manual-friend-add__hint {
   margin: 8px 0;
-  color: var(--ui-text-secondary, #6b7280);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.6;
+  color: var(--ui-text-secondary, #6b7280);
+}
+
+.manual-friend-add__bg-hint {
+  margin-top: -4px;
 }
 
 .manual-friend-add__input-row {
@@ -499,7 +632,6 @@ function markChunkFailed(chunk: PendingItem[], message: string) {
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 8px;
-  margin-top: 4px;
 }
 
 .manual-friend-add__input {

@@ -179,6 +179,9 @@ function createDataProvider(options: DataProviderOptions) {
         delFriend: (accountRef: string, gid: number) => callWorkerApi(resolveAccountRefId(accountRef), 'delFriend', gid),
         manualAddFriends: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'manualAddFriends', payload),
         previewManualAddFriends: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'previewManualAddFriends', payload),
+        startManualAddFriendsJob: (accountRef: string, payload: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'startManualAddFriendsJob', payload),
+        getManualAddFriendsJobStatus: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getManualAddFriendsJobStatus'),
+        stopManualAddFriendsJob: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'stopManualAddFriendsJob'),
         getBulletinList: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getBulletinList'), // 游戏公告列表
         getBulletinDetail: (accountRef: string, bulletinId: unknown) => callWorkerApi(resolveAccountRefId(accountRef), 'getBulletinDetail', bulletinId), // 游戏公告正文
         getBag: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getBag'),

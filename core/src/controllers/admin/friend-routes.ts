@@ -202,6 +202,56 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    // API: 启动后台异步加好友任务（解析、去重、过滤已有好友后立即返回，后台逐条发送）
+    // body: { text?: string, lines?: string[], mode?: 'auto' | 'share_link' | 'gid' }，最多 5000 行
+    app.post('/api/friends/manual-add/start', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const text = typeof body.text === 'string' ? body.text : '';
+        const lines = Array.isArray(body.lines) ? body.lines.map((v: unknown) => String(v ?? '')) : undefined;
+        if (!text.trim() && !(lines && lines.some((l: string) => l.trim()))) {
+            return res.status(400).json({ ok: false, error: '请输入或导入至少一行 GID 或分享链接' });
+        }
+        const mode = typeof body.mode === 'string' ? body.mode : 'auto';
+
+        try {
+            const data = await ctx.provider.startManualAddFriendsJob(id, { text, ...(lines ? { lines } : {}), mode });
+            if (data && data.ok === false) {
+                const status = data.code === 'JOB_RUNNING' ? 409 : 400;
+                return res.status(status).json({ ok: false, error: data.error || '启动后台加好友任务失败', code: data.code, data: data.job });
+            }
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 查询后台异步加好友任务进度与结果
+    app.get('/api/friends/manual-add/status', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        try {
+            const data = await ctx.provider.getManualAddFriendsJobStatus(id);
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 停止后台异步加好友任务
+    app.post('/api/friends/manual-add/stop', async (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        try {
+            const data = await ctx.provider.stopManualAddFriendsJob(id);
+            res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
     // API: 游戏内删除好友
     app.post('/api/friend/:gid/delete', async (req: Request, res: Response) => {
         const id = getAccId(ctx, req);

@@ -1171,6 +1171,7 @@ function quiesceBot(reason: string, detach = false): void | Promise<void> {
     stopFarmCheckLoop();
     stopFriendCheckLoop();
     stopDailyRoutineTimer();
+    try { require('../services/friend/manual-friend-add').stopManualAddFriendsJob('账号停止'); } catch { /* 忽略 */ }
     cleanupTaskSystem();
     workerScheduler.clearAll();
     detachRuntimeListeners();
@@ -1331,6 +1332,15 @@ async function handleApiCall(msg: any): Promise<void> {
                     break;
                 case 'previewManualAddFriends': // 手动加好友导入预览：解析、去重、过滤已是好友（不发送申请）
                     result = await require('../services/friend/manual-friend-add').previewManualAddFriends(args[0] || {});
+                    break;
+                case 'startManualAddFriendsJob': // 启动后台异步加好友任务（立即返回任务快照）
+                    result = await require('../services/friend/manual-friend-add').startManualAddFriendsJob(args[0] || {});
+                    break;
+                case 'getManualAddFriendsJobStatus': // 查询后台加好友任务进度
+                    result = require('../services/friend/manual-friend-add').getManualAddFriendsJobStatus();
+                    break;
+                case 'stopManualAddFriendsJob': // 停止后台加好友任务
+                    result = require('../services/friend/manual-friend-add').stopManualAddFriendsJob('用户停止');
                     break;
                 case 'getSeeds':
                     result = await getAvailableSeeds(args[0] === true);

@@ -22,6 +22,8 @@ const API_CALL_TIMEOUTS_MS: Record<string, number> = {
     manualAddFriends: 240000,
     // 手动加好友导入预览：需要拉取一次当前好友列表
     previewManualAddFriends: 60000,
+    // 后台异步加好友：启动时需要拉取一次当前好友列表
+    startManualAddFriendsJob: 60000,
 };
 
 interface WorkerManagerOptions {

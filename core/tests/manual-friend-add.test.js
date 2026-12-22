@@ -331,3 +331,160 @@ test('发送：全部已是好友时只返回跳过结果', async () => {
     assert.deepEqual(sleeps, []);
     assert.ok(!calls.some(c => c.method === 'ReportArkClick' || c.method === 'Enter'));
 });
+
+const tick = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function waitFor(fn, timeoutMs = 5000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        if (fn()) return true;
+        await tick(10);
+    }
+    return fn();
+}
+
+test('后台任务：start 立即返回 running，条目在后台异步执行并完成，计数准确', async () => {
+    const { mod, calls, logs } = harness({ platform: 'wx' });
+    assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
+    const text = [share('1234567890'), share('2345678901'), '3456789012', share('1234567890')].join('\n');
+    const t0 = Date.now();
+    const started = await mod.startManualAddFriendsJob({ text }, { delayMs: 40 });
+    assert.ok(Date.now() - t0 < 500);
+    assert.equal(started.ok, true);
+    assert.equal(started.hasJob, true);
+    assert.equal(started.running, true);
+    assert.equal(started.done, false);
+    assert.equal(started.inputLines, 4);
+    assert.equal(started.duplicatesRemoved, 1);
+    assert.equal(started.total, 3);
+    assert.equal(started.processed, 0);
+    assert.ok(started.jobId);
+    // 返回时后台尚未全部完成
+    assert.ok(calls.filter(c => c.method === 'ReportArkClick' || c.method === 'Enter').length < 3);
+
+    // 运行中查询状态
+    const mid = mod.getManualAddFriendsJobStatus();
+    assert.equal(mid.running, true);
+    assert.equal(mid.jobId, started.jobId);
+
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    const end = mod.getManualAddFriendsJobStatus();
+    assert.equal(end.running, false);
+    assert.equal(end.stopped, false);
+    assert.equal(end.processed, 3);
+    assert.equal(end.okCount, 3);
+    assert.equal(end.failCount, 0);
+    assert.equal(end.results.length, 3);
+    assert.ok(end.finishedAt >= end.startedAt);
+    assert.deepEqual(calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890', '2345678901']);
+    assert.deepEqual(calls.filter(c => c.method === 'Enter').map(c => c.gid), [3456789012]);
+    const logText = JSON.stringify(logs);
+    assert.ok(!logText.includes('test_openid'));
+    assert.ok(!logText.includes('0123456789abcdef'));
+    assert.ok(logText.includes('后台任务'));
+    // 快照是副本
+    end.results.length = 0;
+    assert.equal(mod.getManualAddFriendsJobStatus().results.length, 3);
+});
+
+test('后台任务：运行中再次启动被拒绝；完成后可再次启动', async () => {
+    const { mod } = harness({ platform: 'wx' });
+    const first = await mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901'), share('3456789012')].join('\n') }, { delayMs: 60 });
+    assert.equal(first.running, true);
+    const second = await mod.startManualAddFriendsJob({ text: share('4567890123') }, { delayMs: 0 });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, 'JOB_RUNNING');
+    assert.match(second.error, /当前已有加好友后台任务正在执行/);
+    assert.equal(second.job.jobId, first.jobId);
+    // 并发启动
+    const [a, b] = await Promise.all([
+        (async () => { mod.stopManualAddFriendsJob(); return null; })(),
+        mod.startManualAddFriendsJob({ text: share('5678901234') }, { delayMs: 0 }),
+    ]);
+    assert.equal(b.ok, false);
+    assert.equal(a, null);
+    assert.ok(await waitFor(() => !mod.getManualAddFriendsJobStatus().running));
+    assert.equal(mod.getManualAddFriendsJobStatus().stopped, true);
+    const third = await mod.startManualAddFriendsJob({ text: share('4567890123') }, { delayMs: 0 });
+    assert.equal(third.ok, true);
+    assert.notEqual(third.jobId, first.jobId);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    assert.equal(mod.getManualAddFriendsJobStatus().okCount, 1);
+});
+
+test('后台任务：stop 停止剩余条目（stopped=true, running=false），等待间隔会被提前唤醒', async () => {
+    const { mod, calls } = harness({ platform: 'wx' });
+    const text = Array.from({ length: 5 }, (_, i) => share(String(1000000001 + i))).join('\n');
+    const started = await mod.startManualAddFriendsJob({ text }, { delayMs: 2000 });
+    assert.equal(started.running, true);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().processed >= 1));
+    const t0 = Date.now();
+    const stopping = mod.stopManualAddFriendsJob('用户停止');
+    assert.equal(stopping.stopRequested, true);
+    assert.ok(await waitFor(() => !mod.getManualAddFriendsJobStatus().running, 1500));
+    assert.ok(Date.now() - t0 < 1500);
+    const end = mod.getManualAddFriendsJobStatus();
+    assert.equal(end.stopped, true);
+    assert.equal(end.done, true);
+    assert.equal(end.running, false);
+    assert.ok(end.processed >= 1 && end.processed < 5);
+    assert.equal(calls.filter(c => c.method === 'ReportArkClick').length, end.processed);
+    // 未运行时停止安全返回当前快照
+    const again = mod.stopManualAddFriendsJob();
+    assert.equal(again.stopped, true);
+});
+
+test('后台任务：启动前过滤已是好友；好友列表失败或 partial 时拒绝启动', async () => {
+    let h = harness({ platform: 'wx', friends: [2345678901] });
+    let res = await h.mod.startManualAddFriendsJob({ text: [share('2345678901'), share('1234567890'), 'not a gid'].join('\n') }, { delayMs: 0 });
+    assert.equal(res.ok, true);
+    assert.equal(res.existingFriendCount, 1);
+    assert.equal(res.skippedCount, 1);
+    assert.equal(res.invalidLines, 1);
+    assert.equal(res.total, 1);
+    assert.deepEqual(res.skippedExistingGids, [2345678901]);
+    assert.ok(await waitFor(() => h.mod.getManualAddFriendsJobStatus().done));
+    assert.deepEqual(h.calls.filter(c => c.method === 'ReportArkClick').map(c => c.uid), ['1234567890']);
+
+    for (const opts of [{ friendsError: new Error('timeout') }, { friends: [1], friendsPartial: true }]) {
+        h = harness(opts);
+        res = await h.mod.startManualAddFriendsJob({ text: share('1234567890') }, { delayMs: 0 });
+        assert.equal(res.ok, false);
+        assert.equal(res.code, 'FRIEND_LIST_UNAVAILABLE');
+        assert.match(res.error, /未启动/);
+        assert.equal(res.job.hasJob, false);
+        await tick(30);
+        assert.ok(!h.calls.some(c => c.method === 'ReportArkClick' || c.method === 'Enter'));
+    }
+});
+
+test('后台任务：没有待发送条目时立即完成（done=true, running=false）；空输入与超过 5000 行拒绝', async () => {
+    let h = harness({ platform: 'wx', friends: [1234567890] });
+    let res = await h.mod.startManualAddFriendsJob({ text: '1234567890' }, { delayMs: 0 });
+    assert.equal(res.ok, true);
+    assert.equal(res.running, false);
+    assert.equal(res.done, true);
+    assert.equal(res.total, 0);
+    assert.equal(res.skippedCount, 1);
+
+    h = harness();
+    res = await h.mod.startManualAddFriendsJob({ text: '  \n' });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'INVALID_INPUT');
+    const lines = n => Array.from({ length: n }, (_, i) => String(1000000000 + i)).join('\n');
+    res = await h.mod.startManualAddFriendsJob({ text: lines(5001) });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /5000/);
+    assert.equal(h.mod.getManualAddFriendsJobStatus().hasJob, false);
+});
+
+test('后台任务：单条异常记录为失败，不影响后续条目', async () => {
+    const { mod } = harness({ platform: 'wx', arkError: gameError(1001, '拒绝') });
+    const res = await mod.startManualAddFriendsJob({ text: [share('1234567890'), share('2345678901')].join('\n') }, { delayMs: 0 });
+    assert.equal(res.running, true);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    const end = mod.getManualAddFriendsJobStatus();
+    assert.equal(end.processed, 2);
+    assert.equal(end.failCount, 2);
+    assert.equal(end.results[0].errorCode, 1001);
+});
