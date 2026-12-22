@@ -198,7 +198,8 @@ function normalizeAutoAcceptHarvestStealHarvest(input: unknown, fallback: number
 function normalizeAutoAcceptHarvestStealSteal(input: unknown, fallback: number = 1): number {
     const value = Number.parseInt(input as string, 10);
     const base = Number.isFinite(value) ? value : fallback;
-    return Math.max(1, Math.min(9999, base));
+    // 允许 0（对应收偷比上限 0%），上限放宽到 100000 以支持按百分比保存的 1000:xxxxx
+    return Math.max(0, Math.min(100000, base));
 }
 
 function normalizeBagSeedPriority(input: unknown): number[] {

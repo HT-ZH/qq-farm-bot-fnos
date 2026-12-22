@@ -6,7 +6,6 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import api from '@/api'
 import CareerHarvestSteal from '@/components/CareerHarvestSteal.vue'
-import LevelForecast from '@/components/LevelForecast.vue'
 import { RANCH_IMAGE, useRanchLoader, useRanchUnmountReset } from '@/components/ranch/ranch-shared'
 import RunLogCard from '@/components/RunLogCard.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -14,7 +13,7 @@ import { getPlatformLabel, useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useRanchStore } from '@/stores/ranch'
 import { useStatusStore } from '@/stores/status'
-import { buildFarmSnapshot, buildRanchSnapshot, formatTodayDelta, formatUpdatedAt, mergeOverviewAssets, todayDeltaGroups, todayDeltaTone } from '@/utils/fnos-overview'
+import { buildFarmSnapshot, buildRanchSnapshot, formatTodayDelta, formatUpdatedAt, mergeOverviewAssets, todayDeltaTone } from '@/utils/fnos-overview'
 
 // 2026-11-23 首页合并概览：农场、牧场放在同一个首页（农场、牧场两个空间的「概览」都是这一页）。
 // 当前所在空间读实时数据；另一边读服务端缓存的快照（/api/fnos/overview-cache），不额外实时查游戏。
@@ -89,8 +88,17 @@ const ranchSnap = computed<OverviewSnapshot | null>(() => ranchLive.value
 
 // 今日农场 / 今日牧场的经验、资产、库存净增减（服务端按账号持久化当天基准）
 const todayDelta = ref<TodayDeltaView | null>(null)
+// 首页按类别分行展示：经验增减 / 资产增减 / 库存增减 各自独立一块（运行日志仍沿用 todayDeltaGroups 的合并分组）
 function deltaGroups(space: 'farm' | 'ranch') {
-  return todayDeltaGroups(todayDelta.value, space)
+  const side = todayDelta.value?.[space]
+  if (!side)
+    return []
+  const clean = (list: unknown) => (Array.isArray(list) ? list : []).filter((i: any) => i && typeof i === 'object' && Number.isFinite(Number(i.delta)))
+  return [
+    { key: 'exp', label: '经验', items: clean(side.exp) },
+    { key: 'assets', label: '资产', items: clean(side.assets) },
+    { key: 'stock', label: '库存', items: clean(side.stock) },
+  ].filter(g => g.items.length > 0)
 }
 
 async function loadCache(reset = true) {
@@ -107,7 +115,7 @@ async function loadCache(reset = true) {
     const { data } = await api.get('/api/fnos/overview-cache', { headers: { 'x-account-id': id }, skipErrorToast: true } as any)
     if (data?.ok && String(currentAccountId.value || '') === id)
       cache.value = { farm: data.data?.farm || null, ranch: data.data?.ranch || null }
-      todayDelta.value = data.data?.todayDelta || null
+    todayDelta.value = data.data?.todayDelta || null
   }
   catch {
     // 缓存读不到就当作没有，对应区块显示「暂无缓存」
@@ -129,10 +137,6 @@ const mergedAssets = computed(() => mergeOverviewAssets(
   farmLive.value ? now.value.getTime() : (cache.value.farm?.updatedAt || 0),
   ranchLive.value ? now.value.getTime() : (cache.value.ranch?.updatedAt || 0),
 ))
-const mergedStock = computed(() => [
-  ...(farmSnap.value?.stock || []).map(t => ({ ...t, from: 'farm' as const })),
-  ...(ranchSnap.value?.stock || []).map(t => ({ ...t, from: 'ranch' as const })),
-])
 const assetStamp = computed(() => `农场${farmStamp.value.live ? '实时' : (cache.value.farm?.updatedAt ? `缓存 ${formatUpdatedAt(cache.value.farm.updatedAt, now.value.getTime())}` : '无缓存')} · 牧场${ranchStamp.value.live ? '实时' : (cache.value.ranch?.updatedAt ? `缓存 ${formatUpdatedAt(cache.value.ranch.updatedAt, now.value.getTime())}` : '无缓存')}`)
 
 const FARM_ICONS: Record<string, string> = {
@@ -144,12 +148,7 @@ const FARM_ICONS: Record<string, string> = {
   1012: 'i-fas-vial text-emerald-500',
   3001: 'i-fas-bookmark text-violet-400',
   3002: 'i-fas-gem text-violet-400',
-}
-const TODO_ICONS: Record<string, string> = {
-  harvest: 'i-carbon-wheat text-amber-500',
-  produce: 'i-carbon-circle-dash text-green-500',
-  feed: 'i-carbon-flash text-sky-500',
-  clean: 'i-carbon-clean text-violet-400',
+  dogFood: 'i-carbon-pet-image-o text-amber-600',
 }
 function expPercent(snap: OverviewSnapshot | null) {
   const needed = snap?.exp?.needed || 0
@@ -205,6 +204,119 @@ const expRate = computed(() => {
   return `${Math.floor(hours > 0 ? gain / hours : 0)}/时`
 })
 
+// 农场升级预计：只保留简洁的时间文字，不再展示「收获排期 + 历史均值」「已种植 X 处」等估算说明
+const farmUpgradeText = computed(() => {
+  if (!isOnline.value)
+    return ''
+  const value: any = status.value?.levelForecast
+  if (!value)
+    return '等待预测数据'
+  if (!value.estimatedAt)
+    return value.plotCount ? '本轮收获不足升级' : '等待预测数据'
+  if (value.source === 'ready')
+    return '收获后可升级'
+  const minutes = Math.max(1, Math.ceil((value.estimatedAt - value.generatedAt) / 60000))
+  const duration = minutes < 60 ? `${minutes} 分钟` : `${(minutes / 60).toFixed(1)} 小时`
+  return value.source === 'planted' ? `约 ${duration}后收获可升级` : `约 ${duration}后升级`
+})
+
+// 牧场经验/时：用今日牧场经验净增减 / 今日基准以来经过的时间（北京时间 0 点起算）估算；
+// 没有今日经验记录、增量为 0 或累计不足 30 分钟时显示「待累计」，不编造速率。
+const RANCH_RATE_MIN_HOURS = 0.5
+function beijingHoursSinceMidnight(ts: number) {
+  const shifted = new Date(ts + 8 * 3600 * 1000)
+  return (shifted.getUTCHours() * 3600 + shifted.getUTCMinutes() * 60 + shifted.getUTCSeconds()) / 3600
+}
+const ranchExpPerHour = computed<number | null>(() => {
+  const items = todayDelta.value?.ranch?.exp
+  const item = Array.isArray(items) ? items.find((i: any) => i && Number.isFinite(Number(i.delta))) : null
+  if (!item)
+    return null
+  const delta = Number(item.delta)
+  const hours = beijingHoursSinceMidnight(now.value.getTime())
+  if (!(delta > 0) || hours < RANCH_RATE_MIN_HOURS)
+    return null
+  return delta / hours
+})
+const ranchExpRateText = computed(() => ranchExpPerHour.value === null ? '待累计' : `${Math.floor(ranchExpPerHour.value)}/时`)
+const ranchUpgradeText = computed(() => {
+  const rate = ranchExpPerHour.value
+  const snap = ranchSnap.value
+  if (rate === null || !snap)
+    return ''
+  const remaining = Math.max(0, (Number(snap.exp?.needed) || 0) - (Number(snap.exp?.current) || 0))
+  if (!(Number(snap.exp?.needed) > 0))
+    return ''
+  if (remaining <= 0)
+    return '经验已满，待升级'
+  const hours = remaining / rate
+  return hours < 1 ? `约 ${Math.max(1, Math.ceil(hours * 60))} 分钟后升级` : `约 ${hours.toFixed(1)} 小时后升级`
+})
+
+// 狗粮剩余：食盆剩余保护时长（DogService.GetDogInfo 的 protect_time，/api/pets 返回 protectDuration）
+// 加上背包里未使用的狗粮（90004 1天 / 90005 3天 / 90006 5天，按个数 × 时长）。
+const DOG_FOOD_SECONDS: Record<number, number> = { 90004: 86400, 90005: 3 * 86400, 90006: 5 * 86400 }
+const dogBowlSeconds = ref<number | null>(null)
+const dogBowlAccount = ref('')
+async function loadDogBowl() {
+  const id = currentAccountId.value
+  if (!id || !currentAccount.value?.running || !status.value?.connection?.connected)
+    return
+  try {
+    const res = await api.get('/api/pets', { headers: { 'x-account-id': id }, skipErrorToast: true } as any)
+    if (String(currentAccountId.value ?? '') !== String(id))
+      return
+    if (res.data?.ok && res.data.data && Number.isFinite(Number(res.data.data.protectDuration))) {
+      dogBowlSeconds.value = Math.max(0, Number(res.data.data.protectDuration))
+      dogBowlAccount.value = String(id)
+    }
+  }
+  catch {
+    // 读不到就保留上次结果或显示 —
+  }
+}
+const dogBagFoodSeconds = computed<number | null>(() => {
+  const list = bagStore.allItems
+  if (!Array.isArray(list) || list.length === 0)
+    return null
+  let total = 0
+  for (const it of list) {
+    const d = DOG_FOOD_SECONDS[Number(it?.id)]
+    if (d)
+      total += d * Math.max(0, Math.trunc(Number(it?.count) || 0))
+  }
+  return total
+})
+function formatDogDuration(seconds: number) {
+  const n = Math.max(0, Math.floor(seconds))
+  const d = Math.floor(n / 86400)
+  const h = Math.floor((n % 86400) / 3600)
+  if (d > 0)
+    return `${d}天${h}小时`
+  return `${(n / 3600).toFixed(1)}h`
+}
+const dogFoodTile = computed(() => {
+  const bowl = dogBowlAccount.value === String(currentAccountId.value ?? '') ? dogBowlSeconds.value : null
+  const bag = dogBagFoodSeconds.value
+  if (bowl === null && bag === null)
+    return { key: 'dogFood', label: '狗粮', value: '—', from: 'farm' as const, title: '狗粮剩余：暂无数据' }
+  const total = (bowl ?? 0) + (bag ?? 0)
+  const parts: string[] = []
+  if (bowl !== null)
+    parts.push(`食盆剩余 ${formatDogDuration(bowl)}`)
+  if (bag !== null)
+    parts.push(`背包未用狗粮 ${formatDogDuration(bag)}`)
+  return { key: 'dogFood', label: '狗粮', value: formatDogDuration(total), from: 'farm' as const, title: `狗粮剩余 ${formatDogDuration(total)}（${parts.join(' + ')}）` }
+})
+
+const mergedStock = computed(() => {
+  const farm = (farmSnap.value?.stock || []).map(t => ({ ...t, from: 'farm' as const }))
+  const ranch = (ranchSnap.value?.stock || []).map(t => ({ ...t, from: 'ranch' as const }))
+  if (farm.length === 0 && ranch.length === 0)
+    return []
+  return [...farm, dogFoodTile.value, ...ranch]
+})
+
 function formatUptime(seconds: number) {
   const d = Math.floor(seconds / 86400)
   const h = Math.floor((seconds % 86400) / 3600)
@@ -257,6 +369,9 @@ async function refresh() {
 
 watch(currentAccountId, async () => {
   diamondBalance.value = 0
+  dogBowlSeconds.value = null
+  dogBowlAccount.value = ''
+  void loadDogBowl()
   await loadCache()
   await refresh()
   await refreshDiamond()
@@ -280,12 +395,14 @@ watch(() => status.value?.operations, (next, prev) => {
 })
 
 onMounted(async () => {
+  void loadDogBowl()
   await loadCache()
   await refresh()
   await refreshDiamond()
 })
 useIntervalFn(refresh, 10000)
 useIntervalFn(() => loadCache(false), 30000)
+useIntervalFn(loadDogBowl, 60000)
 </script>
 
 <template>
@@ -318,7 +435,7 @@ useIntervalFn(() => loadCache(false), 30000)
             </button>
           </div>
 
-          <div class="ov-exps">
+          <div class="ov-exps ov-exps--split">
             <div v-for="g in groups" :key="g.space" class="ov-exp" :title="`${g.name}经验 ${expText(g.snap)}`">
               <div class="ov-exp__labels">
                 <span class="ov-exp__title"><span class="ov-exp__name">{{ g.name }}经验</span><small class="ov-stamp" :class="{ 'is-live': g.stamp.live }" :title="g.stamp.text">{{ g.stamp.text }}</small></span>
@@ -330,13 +447,13 @@ useIntervalFn(() => loadCache(false), 30000)
               <div class="ov-exp__track">
                 <div class="ov-exp__bar" :style="{ width: `${g.snap ? expPercent(g.snap) : 0}%` }" />
               </div>
+              <div class="ov-exp__rate">
+                <span>本次经验/时 <b>{{ g.space === 'farm' ? expRate : ranchExpRateText }}</b></span>
+                <span class="ov-exp__eta">{{ g.space === 'farm' ? farmUpgradeText : ranchUpgradeText }}</span>
+              </div>
             </div>
           </div>
 
-          <div v-if="farmLive" class="ov-account__foot">
-            <span>本次经验/时 <b>{{ expRate }}</b></span>
-            <LevelForecast v-if="isOnline" class="ov-forecast" :forecast="status?.levelForecast" />
-          </div>
           <div v-if="ranchError && !ranchLive && inRanch" class="ov-account__foot">
             <span>牧场读取失败：{{ ranchError }}</span>
           </div>
@@ -349,7 +466,7 @@ useIntervalFn(() => loadCache(false), 30000)
           </h3>
           <div v-if="mergedAssets.length" class="ov-tiles ov-tiles--dense">
             <div v-for="t in mergedAssets" :key="t.key" class="ov-tile">
-              <span class="ov-tile__label"><img v-if="t.image || t.imageId" class="ov-tile__img" :src="t.image || RANCH_IMAGE(t.imageId!)" alt=""><span v-else :class="FARM_ICONS[String(t.key)]" />{{ t.label }}</span>
+              <span class="ov-tile__label"><img v-if="(t as any).image || (t as any).imageId" class="ov-tile__img" :src="(t as any).image || RANCH_IMAGE((t as any).imageId)" alt=""><span v-else :class="FARM_ICONS[String(t.key)]" />{{ t.label }}</span>
               <strong class="ov-tile__value" :title="t.value">{{ t.value }}</strong>
             </div>
           </div>
@@ -364,8 +481,8 @@ useIntervalFn(() => loadCache(false), 30000)
             <span>库存</span><small class="ov-stamp">{{ assetStamp }}</small>
           </h3>
           <div v-if="mergedStock.length" class="ov-tiles ov-tiles--dense">
-            <div v-for="t in mergedStock" :key="`${t.from}-${t.key}`" class="ov-tile" :title="t.from === 'farm' ? '农场' : '牧场'">
-              <span class="ov-tile__label"><img v-if="t.image || t.imageId" class="ov-tile__img" :src="t.image || RANCH_IMAGE(t.imageId!)" alt=""><span v-else :class="FARM_ICONS[String(t.key)]" />{{ t.label }}</span>
+            <div v-for="t in mergedStock" :key="`${t.from}-${t.key}`" class="ov-tile" :title="(t as any).title || (t.from === 'farm' ? '农场' : '牧场')">
+              <span class="ov-tile__label"><img v-if="(t as any).image || (t as any).imageId" class="ov-tile__img" :src="(t as any).image || RANCH_IMAGE((t as any).imageId)" alt=""><span v-else :class="FARM_ICONS[String(t.key)]" />{{ t.label }}</span>
               <strong class="ov-tile__value">{{ t.value }}</strong>
             </div>
           </div>
@@ -414,7 +531,10 @@ useIntervalFn(() => loadCache(false), 30000)
                 <span>{{ g.name }}</span><small class="ov-stamp" :class="{ 'is-live': g.stamp.live }">{{ g.stamp.text }}</small>
               </div>
               <EmptyState v-if="g.space === 'farm' && g.stamp.live && !status?.connection?.connected" bare title="账号未登录" description="启动账号后显示今日统计" icon="i-carbon-connection-signal-off" />
-              <dl v-else-if="g.snap?.today?.length" class="ov-mini-grid">
+              <div v-if="g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-delta-label ov-delta-label--first">
+                操作统计
+              </div>
+              <dl v-if="g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-mini-grid">
                 <div v-for="item in g.snap.today" :key="item.key" class="ranch-todo ranch-todo--mini" :class="{ 'is-zero': !item.count }">
                   <dt class="text-xs text-gray-500 dark:text-gray-400">
                     {{ item.label }}
@@ -424,12 +544,12 @@ useIntervalFn(() => loadCache(false), 30000)
                   </dd>
                 </div>
               </dl>
-              <div v-else class="ov-stamp">
+              <div v-else-if="!g.snap?.today?.length && !(g.space === 'farm' && g.stamp.live && !status?.connection?.connected)" class="ov-stamp">
                 {{ g.snap ? '暂无统计' : '暂无缓存' }}
               </div>
               <!-- 今日经验 / 资产 / 库存净增减：以当天第一次读到的真实数值为基准 -->
-              <template v-for="grp in deltaGroups(g.space)" :key="grp.key">
-                <div class="ov-delta-label">
+              <template v-for="(grp, gi) in deltaGroups(g.space)" :key="grp.key">
+                <div class="ov-delta-label" :class="{ 'ov-delta-section': gi === 0 }">
                   {{ grp.label }}增减
                 </div>
                 <dl class="ov-mini-grid">
@@ -462,25 +582,6 @@ useIntervalFn(() => loadCache(false), 30000)
             <CareerHarvestSteal :career="ranchSnap.career" variant="tiles" compact />
           </section>
 
-          <!-- 待处理 -->
-          <section v-if="ranchSnap?.todo?.length" class="farm-card rounded-2xl p-4">
-            <header class="ranch-card-head">
-              <h3 class="flex items-center gap-2 text-sm font-display font-medium">
-                <span class="i-carbon-task" /> <span>牧场待处理</span>
-              </h3>
-              <small class="ov-stamp" :class="{ 'is-live': ranchStamp.live }">{{ ranchStamp.text }}</small>
-            </header>
-            <div class="ov-mini-grid">
-              <div v-for="item in ranchSnap.todo" :key="item.key" class="ranch-todo ranch-todo--mini" :class="{ 'is-zero': !item.value }">
-                <div class="flex items-center gap-1">
-                  <span class="select-none text-sm" :class="TODO_ICONS[item.key]" />
-                  <span class="text-xs text-gray-500">{{ item.label }}</span>
-                </div>
-                <b>{{ item.value }}</b>
-              </div>
-            </div>
-          </section>
-
           <!-- 设施 -->
           <section v-if="ranchSnap?.facilities?.length" class="farm-card rounded-2xl p-4">
             <header class="ranch-card-head">
@@ -503,7 +604,7 @@ useIntervalFn(() => loadCache(false), 30000)
           </section>
           <section v-else-if="!ranchSnap" class="farm-card rounded-2xl p-4">
             <h3 class="mb-2 flex items-center gap-2 text-sm font-display font-medium">
-              <span class="i-carbon-building" /> <span>牧场生涯 / 待处理 / 设施</span>
+              <span class="i-carbon-building" /> <span>牧场生涯 / 设施</span>
             </h3>
             <div class="ov-stamp">
               暂无缓存，进入牧场后自动记录
@@ -748,6 +849,33 @@ useIntervalFn(() => loadCache(false), 30000)
   transition: width 0.5s ease;
 }
 
+.ov-exps--split {
+  padding-top: 12px;
+  border-top: 1px dashed var(--ui-border-strong);
+}
+
+.ov-exp__rate {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  margin-top: 6px;
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+
+.ov-exp__rate b {
+  color: var(--ui-ink);
+  font-weight: var(--fw-600);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-exp__title .ov-stamp {
+  flex: none;
+  overflow: visible;
+  text-overflow: clip;
+}
+
 .ov-account__foot {
   display: grid;
   gap: 4px;
@@ -811,6 +939,16 @@ useIntervalFn(() => loadCache(false), 30000)
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ov-delta-label--first {
+  margin-top: 0;
+}
+
+.ov-delta-section {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ui-border);
 }
 
 .ov-delta-label {

@@ -91,7 +91,8 @@ test('一张卡片：合并后的首页用 RunLogCard（农场、牧场两个空
   assert.match(card, /FNOS_LOG_SPACE_VIEWS/)
   assert.match(card, /FNOS_RANCH_SCOPE_OPTIONS/)
   assert.match(card, /log-row--ranch/)
-  assert.match(card, /ranch-log-summary/)
-  assert.match(card, /farm-log-summary/)
-  assert.match(card, /今日农场/)
+  // 今日农场 / 今日牧场汇总已从运行日志移除，只在右侧「今日收益统计」显示一次
+  assert.doesNotMatch(card, /ranch-log-summary/)
+  assert.doesNotMatch(card, /farm-log-summary/)
+  assert.doesNotMatch(card, /fnos-day-summary__title/)
 })

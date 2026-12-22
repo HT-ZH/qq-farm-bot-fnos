@@ -970,3 +970,178 @@ test('清空日志：已停止的任务可以清空', async () => {
     assert.equal(mod.clearManualAddFriendsJob().hadJob, true);
     assert.equal(mod.getManualAddFriendsJobStatus().hasJob, false);
 });
+
+// ===== 申请前等级 / 收偷比过滤，以及今日申请上限（1005027）自动停止 =====
+
+function filterHarness(opts = {}) {
+    const h = harness(opts);
+    const careerCalls = [];
+    const career = opts.career || {};
+    const getCareerInfoFn = async (gid) => {
+        careerCalls.push(gid);
+        const c = typeof career === 'function' ? career(gid) : career[gid];
+        if (c instanceof Error) throw c;
+        if (c === undefined) throw new Error('no career');
+        return c;
+    };
+    return { ...h, careerCalls, getCareerInfoFn };
+}
+
+const levels = { 1000000001: 32, 1000000002: 40, 1000000003: 55 };
+const enterWithLevel = gid => ({ apply_key: `abcdef0123456789:${gid}`, basic: { level: levels[gid] ?? 60 } });
+const gids3 = ['1000000001', '1000000002', '1000000003'].join('\n');
+
+async function runJob(mod, payload, options) {
+    const started = await mod.startManualAddFriendsJob(payload, { delayMs: 1, ...options });
+    assert.equal(started.ok, true);
+    assert.ok(await waitFor(() => mod.getManualAddFriendsJobStatus().done));
+    return { started, end: mod.getManualAddFriendsJobStatus() };
+}
+
+test('收偷比公式：偷菜 ÷ 收获 × 100%；偷菜 0 为 0%，收获 0 且偷菜 > 0 为 Infinity', () => {
+    const { mod } = harness();
+    assert.equal(Math.round(mod.computeStealRatioPercent(25875200, 18249800) * 10) / 10, 70.5);
+    assert.equal(mod.computeStealRatioPercent(1000, 0), 0);
+    assert.equal(mod.computeStealRatioPercent(0, 5), Infinity);
+    assert.equal(mod.computeStealRatioPercent(0, 0), 0);
+});
+
+test('过滤默认关闭：不读取等级也不查生涯，行为与原来一致', async () => {
+    const { mod, calls, careerCalls, getCareerInfoFn } = filterHarness({ enter: enterWithLevel });
+    const { started, end } = await runJob(mod, { text: gids3 }, { getCareerInfoFn });
+    assert.equal(started.filterMinLevelEnabled, false);
+    assert.equal(started.filterMaxStealRatioEnabled, false);
+    assert.equal(started.minLevel, 40);
+    assert.equal(started.maxStealRatioPercent, 50);
+    assert.equal(end.okCount, 3);
+    assert.equal(end.filteredCount, 0);
+    assert.equal(careerCalls.length, 0);
+    assert.equal(calls.filter(c => c.method === 'ApplyFriend').length, 3);
+});
+
+test('只开等级过滤：等级 < 40 跳过，不发 ApplyFriend，不写已申请记录，仍 Leave', async () => {
+    const { mod, calls, careerCalls, getCareerInfoFn, store, storeDir, accountId } = filterHarness({ enter: enterWithLevel });
+    const { end } = await runJob(mod, { text: gids3, filterMinLevelEnabled: true, minLevel: 40 }, { getCareerInfoFn });
+    assert.equal(end.okCount, 2);
+    assert.equal(end.filteredCount, 1);
+    assert.equal(end.failCount, 0);
+    const skipped = end.results.find(r => r.gid === 1000000001);
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.skipReason, 'level_below_min');
+    assert.equal(skipped.reason, '等级 32 < 40');
+    assert.equal(skipped.level, 32);
+    assert.equal(skipped.applySent, false);
+    assert.equal(skipped.rawInput, undefined);
+    assert.deepEqual(calls.filter(c => c.method === 'ApplyFriend').map(c => c.req.friend_gid), [1000000002, 1000000003]);
+    assert.ok(calls.some(c => c.method === 'Leave' && c.gid === 1000000001));
+    assert.equal(careerCalls.length, 0);
+    const applied = store.loadAppliedGids(accountId, { storeDir });
+    assert.ok(!applied.has(1000000001));
+    assert.ok(applied.has(1000000002));
+});
+
+test('只开收偷比过滤：1824.98万 / 2587.52万 = 70.5% > 50% 跳过，并带上生涯数据', async () => {
+    const career = {
+        1000000001: { harvest: 25875200, steal: 18249800 },
+        1000000002: { harvest: 1000000, steal: 500000 },
+        1000000003: { harvest: 1000000, steal: 0 },
+    };
+    const { mod, calls, careerCalls, getCareerInfoFn, store, storeDir, accountId } = filterHarness({ enter: enterWithLevel, career });
+    const { end } = await runJob(mod, { text: gids3, filterMaxStealRatioEnabled: true, maxStealRatioPercent: 50 }, { getCareerInfoFn });
+    assert.equal(end.okCount, 2);
+    assert.equal(end.filteredCount, 1);
+    const skipped = end.results.find(r => r.gid === 1000000001);
+    assert.equal(skipped.skipReason, 'steal_ratio_above_max');
+    assert.equal(skipped.reason, '收偷比 70.5% > 50%（收获 2587.52万 / 偷菜 1824.98万）');
+    assert.equal(skipped.harvestCount, 25875200);
+    assert.equal(skipped.stealCount, 18249800);
+    assert.equal(skipped.stealRatioPercent, 70.5);
+    assert.deepEqual(careerCalls.sort(), [1000000001, 1000000002, 1000000003]);
+    assert.ok(!calls.some(c => c.method === 'ApplyFriend' && c.req.friend_gid === 1000000001));
+    assert.ok(calls.some(c => c.method === 'Leave' && c.gid === 1000000001));
+    const applied = store.loadAppliedGids(accountId, { storeDir });
+    assert.ok(!applied.has(1000000001));
+    assert.ok(applied.has(1000000002) && applied.has(1000000003));
+});
+
+test('收偷比边界：收获 0 且偷菜 > 0 视为超限；偷菜 0 视为 0% 放行', async () => {
+    const career = { 1000000001: { harvest: 0, steal: 10 }, 1000000002: { harvest: 0, steal: 0 } };
+    const { mod, getCareerInfoFn } = filterHarness({ enter: enterWithLevel, career });
+    const { end } = await runJob(mod, { text: '1000000001\n1000000002', filterMaxStealRatioEnabled: 'true', maxStealRatioPercent: '50' }, { getCareerInfoFn });
+    const a = end.results.find(r => r.gid === 1000000001);
+    const b = end.results.find(r => r.gid === 1000000002);
+    assert.equal(a.skipReason, 'steal_ratio_above_max');
+    assert.match(a.reason, /^收偷比 ∞% > 50%/);
+    assert.equal(b.ok, true);
+    assert.ok(!b.skipped);
+});
+
+test('两个过滤都开：等级不足的不查生涯；等级通过后再按收偷比过滤', async () => {
+    const career = { 1000000002: { harvest: 25875200, steal: 18249800 }, 1000000003: { harvest: 1000, steal: 100 } };
+    const { mod, careerCalls, getCareerInfoFn } = filterHarness({ enter: enterWithLevel, career });
+    const { end } = await runJob(mod, { text: gids3, filterMinLevelEnabled: true, minLevel: 40, filterMaxStealRatioEnabled: true, maxStealRatioPercent: 50 }, { getCareerInfoFn });
+    assert.equal(end.results.find(r => r.gid === 1000000001).skipReason, 'level_below_min');
+    assert.equal(end.results.find(r => r.gid === 1000000002).skipReason, 'steal_ratio_above_max');
+    assert.equal(end.results.find(r => r.gid === 1000000003).ok, true);
+    assert.equal(end.filteredCount, 2);
+    assert.equal(end.okCount, 1);
+    assert.ok(!careerCalls.includes(1000000001));
+});
+
+test('拉不到生涯数据：不崩溃，放行并注明已忽略收偷比限制', async () => {
+    const { mod, calls, getCareerInfoFn } = filterHarness({ enter: enterWithLevel, career: { 1000000001: new Error('timeout') } });
+    const { end } = await runJob(mod, { text: '1000000001', filterMaxStealRatioEnabled: true }, { getCareerInfoFn });
+    assert.equal(end.okCount, 1);
+    assert.equal(end.failCount, 0);
+    assert.equal(end.results[0].filterNote, '未获取到生涯数据，已忽略收偷比限制');
+    assert.equal(calls.filter(c => c.method === 'ApplyFriend').length, 1);
+});
+
+test('Enter 回包没有等级：等级过滤放行并注明', async () => {
+    const { mod, getCareerInfoFn } = filterHarness({ enter: gid => ({ apply_key: `abcdef0123456789:${gid}` }) });
+    const { end } = await runJob(mod, { text: '1000000001', filterMinLevelEnabled: true, minLevel: 40 }, { getCareerInfoFn });
+    assert.equal(end.okCount, 1);
+    assert.equal(end.results[0].filterNote, '未获取到对方等级，已忽略等级限制');
+});
+
+test('同步接口 manualAddFriends 同样支持过滤', async () => {
+    const { mod, getCareerInfoFn } = filterHarness({ enter: enterWithLevel });
+    const res = await mod.manualAddFriends({ text: gids3, filterMinLevelEnabled: true, minLevel: 40 }, { getCareerInfoFn });
+    assert.equal(res.filteredCount, 1);
+    assert.equal(res.okCount, 2);
+});
+
+test('今日申请上限 1005027：立即停止剩余条目，当前与剩余都不写已申请记录', async () => {
+    const h = harness({ enter: enterWithLevel, applyError: gameError(1005027, '今日发出的好友申请已达上限，明天再来吧') });
+    const { mod, calls, store, storeDir, accountId } = h;
+    const text = ['1000000001', '1000000002', '1000000003', '1000000004'].join('\n');
+    const { end } = await runJob(mod, { text }, {});
+    assert.equal(end.dailyLimitReached, true);
+    assert.equal(end.stopReason, '今日发出的好友申请已达上限（错误码 1005027），已自动停止剩余任务');
+    assert.equal(end.stopped, false);
+    assert.equal(end.processed, 1);
+    assert.equal(end.unprocessedCount, 3);
+    assert.equal(end.failCount, 1);
+    assert.equal(calls.filter(c => c.method === 'Enter').length, 1);
+    assert.equal(calls.filter(c => c.method === 'ApplyFriend').length, 1);
+    assert.equal(end.results[0].dailyLimitReached, true);
+    assert.equal(end.results[0].errorCode, 1005027);
+    assert.ok(calls.some(c => c.method === 'Leave' && c.gid === 1000000001));
+    assert.equal(store.loadAppliedGids(accountId, { storeDir }).size, 0);
+});
+
+test('今日申请上限：只有错误信息没有错误码时也识别', async () => {
+    const h = harness({ enter: enterWithLevel, applyError: gameError(0, '今日发出的好友申请已达上限，明天再来吧') });
+    const { end } = await runJob(h.mod, { text: gids3 }, {});
+    assert.equal(end.dailyLimitReached, true);
+    assert.equal(end.processed, 1);
+    assert.equal(end.unprocessedCount, 2);
+});
+
+test('同步接口遇 1005027 也停止后续条目', async () => {
+    const h = harness({ enter: enterWithLevel, applyError: gameError(1005027, '今日发出的好友申请已达上限，明天再来吧') });
+    const res = await h.mod.manualAddFriends({ text: gids3 });
+    assert.equal(res.dailyLimitReached, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(h.calls.filter(c => c.method === 'Enter').length, 1);
+});

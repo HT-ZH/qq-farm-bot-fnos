@@ -53,7 +53,18 @@ interface ManualAddItemResult {
     errorCode?: number;
     errorMessage?: string;
     skipped?: boolean;
-    skipReason?: 'already_friend' | 'already_applied';
+    skipReason?: 'already_friend' | 'already_applied' | 'level_below_min' | 'steal_ratio_above_max';
+    /** 被等级 / 收偷比过滤跳过时的原因说明 */
+    reason?: string;
+    /** 过滤相关的非敏感数据：对方等级、生涯收获 / 偷菜数、收偷比（%） */
+    level?: number;
+    harvestCount?: number;
+    stealCount?: number;
+    stealRatioPercent?: number;
+    /** 过滤开启但数据缺失、已忽略该项限制时的说明 */
+    filterNote?: string;
+    /** 该条 ApplyFriend 返回今日申请上限（1005027） */
+    dailyLimitReached?: boolean;
     /**
      * 仅失败条目（!ok && !skipped）：用户输入的原始行，只放在内存任务结果里回给当前用户自己的前端，
      * 绝不写日志、绝不写入已申请记录等落盘文件。
@@ -98,6 +109,16 @@ interface ManualAddOptions {
     accountId?: string;
     /** 已申请记录存放目录（单测隔离用） */
     storeDir?: string;
+    /** 收偷比过滤读取对方生涯数据用；默认调用 career.getCareerInfo（单测可覆盖） */
+    getCareerInfoFn?: (gid: number) => Promise<any>;
+}
+
+/** 申请前过滤条件（默认全部关闭，向后兼容）。 */
+interface ManualAddFilter {
+    filterMinLevelEnabled: boolean;
+    minLevel: number;
+    filterMaxStealRatioEnabled: boolean;
+    maxStealRatioPercent: number;
 }
 
 const MAX_LINES_PER_REQUEST = 50;
@@ -197,6 +218,7 @@ function chooseMethod(parsed: ParsedLine, mode: ManualAddMode, _wx: boolean): { 
 
 function describeError(error: any): { error: string; errorCode?: number; errorMessage?: string } {
     const errorCode = Number(error?.code);
+
     const raw = String(error?.errorMessage || error?.error_message || '').trim();
     const fallback = String(error?.message || error || '未知错误').trim() || '未知错误';
     return {
@@ -425,6 +447,95 @@ async function sendApplyFriend(gid: number, applyKey: string): Promise<void> {
 const ENTER_REASON_SHARE = 5;
 const SHARE_HOST_TYPE = 0;
 
+const DAILY_APPLY_LIMIT_CODE = 1005027;
+const DAILY_APPLY_LIMIT_TEXT = '今日发出的好友申请已达上限';
+const DAILY_APPLY_LIMIT_STOP_REASON = '今日发出的好友申请已达上限（错误码 1005027），已自动停止剩余任务';
+const DEFAULT_MIN_LEVEL = 40;
+const DEFAULT_MAX_STEAL_RATIO_PERCENT = 50;
+
+function parseBoolFlag(raw: unknown, fallback: boolean): boolean {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    if (raw === true || raw === 1) return true;
+    if (raw === false || raw === 0) return false;
+    const t = String(raw).trim().toLowerCase();
+    if (t === 'true' || t === '1' || t === 'on' || t === 'yes') return true;
+    if (t === 'false' || t === '0' || t === 'off' || t === 'no') return false;
+    return fallback;
+}
+
+function parseFilterNumber(raw: unknown, fallback: number): number {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/** 从请求体解析过滤条件：两个开关默认关闭；数值非法时回落到默认 40 / 50。 */
+function resolveManualAddFilter(payload: any): ManualAddFilter {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    return {
+        filterMinLevelEnabled: parseBoolFlag(p.filterMinLevelEnabled, false),
+        minLevel: parseFilterNumber(p.minLevel, DEFAULT_MIN_LEVEL),
+        filterMaxStealRatioEnabled: parseBoolFlag(p.filterMaxStealRatioEnabled, false),
+        maxStealRatioPercent: parseFilterNumber(p.maxStealRatioPercent, DEFAULT_MAX_STEAL_RATIO_PERCENT),
+    };
+}
+
+function levelFilterActive(filter?: ManualAddFilter | null): boolean {
+    return !!filter && filter.filterMinLevelEnabled && filter.minLevel > 0;
+}
+
+function ratioFilterActive(filter?: ManualAddFilter | null): boolean {
+    return !!filter && filter.filterMaxStealRatioEnabled && filter.maxStealRatioPercent >= 0;
+}
+
+function toFiniteNumber(v: any): number {
+    if (v === undefined || v === null) return NaN;
+    const n = typeof v === 'object' && typeof v.toNumber === 'function' ? v.toNumber() : Number(v);
+    return Number.isFinite(n) ? n : NaN;
+}
+
+/** 收偷比 = 偷菜 ÷ 收获 × 100%；偷菜为 0 记 0%，收获为 0 且偷菜 > 0 记 Infinity。 */
+function computeStealRatioPercent(harvestCount: number, stealCount: number): number {
+    const harvest = Math.max(0, Number(harvestCount) || 0);
+    const steal = Math.max(0, Number(stealCount) || 0);
+    if (steal <= 0) return 0;
+    if (harvest <= 0) return Infinity;
+    return (steal / harvest) * 100;
+}
+
+function formatPercent(v: number): string {
+    if (!Number.isFinite(v)) return '∞';
+    return String(Math.round(v * 10) / 10);
+}
+
+function formatCareerCount(v: number): string {
+    const n = Math.max(0, Number(v) || 0);
+    if (n >= 10000) return String(Math.round(n / 100) / 100) + '万';
+    return String(n);
+}
+
+/** ApplyFriend 失败是否为「今日发出的好友申请已达上限」。 */
+function isDailyApplyLimitResult(result: ManualAddItemResult): boolean {
+    if (!result || result.ok || result.skipped) return false;
+    if (Number(result.errorCode) === DAILY_APPLY_LIMIT_CODE) return true;
+    const msg = String(result.errorMessage || '') + ' ' + String(result.error || '');
+    return msg.includes(DAILY_APPLY_LIMIT_TEXT);
+}
+
+async function loadCareerForFilter(gid: number, options: ManualAddOptions): Promise<{ harvest: number; steal: number } | null> {
+    try {
+        const fn = options.getCareerInfoFn || ((g: number) => require('../career').getCareerInfo(g));
+        const career = await fn(gid);
+        if (!career || typeof career !== 'object') return null;
+        const harvest = toFiniteNumber(career.harvest ?? career.total_harvest_count ?? career.totalHarvestCount);
+        const steal = toFiniteNumber(career.steal ?? career.total_steal_count ?? career.totalStealCount);
+        if (!Number.isFinite(harvest) || !Number.isFinite(steal)) return null;
+        return { harvest, steal };
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Enter 进入对方农场 → 取 EnterReply.apply_key → ApplyFriend → finally 里 Leave。
  * 顺序与真实客户端一致：ApplyFriend 在 Leave 之前。
@@ -434,6 +545,8 @@ async function enterAndApply(
     base: ManualAddItemResult,
     enter: () => Promise<any>,
     missingKeyError: string,
+    filter?: ManualAddFilter | null,
+    options: ManualAddOptions = {},
 ): Promise<ManualAddItemResult> {
     let enterOk = false;
     try {
@@ -461,11 +574,66 @@ async function enterAndApply(
         }
 
         const applyKeyPrefix = applyKey.slice(0, 8);
+        const notes: string[] = [];
+        const info: Partial<ManualAddItemResult> = {};
+
+        // 等级过滤：直接读 EnterReply.basic.level，不额外发请求
+        if (levelFilterActive(filter)) {
+            const level = toFiniteNumber(enterReply?.basic?.level);
+            if (Number.isFinite(level)) {
+                info.level = level;
+                if (level < filter!.minLevel) {
+                    return {
+                        ...base,
+                        ok: true,
+                        skipped: true,
+                        skipReason: 'level_below_min',
+                        reason: `等级 ${level} < ${filter!.minLevel}`,
+                        ...info,
+                        enterOk: true,
+                        applyKeyPrefix,
+                        applySent: false,
+                    };
+                }
+            } else {
+                notes.push('未获取到对方等级，已忽略等级限制');
+            }
+        }
+
+        // 收偷比过滤：等级过滤通过且有凭证后才查生涯，避免无谓请求
+        if (ratioFilterActive(filter)) {
+            const career = await loadCareerForFilter(gid, options);
+            if (!career) {
+                notes.push('未获取到生涯数据，已忽略收偷比限制');
+            } else {
+                const ratio = computeStealRatioPercent(career.harvest, career.steal);
+                info.harvestCount = career.harvest;
+                info.stealCount = career.steal;
+                if (Number.isFinite(ratio)) info.stealRatioPercent = Math.round(ratio * 10) / 10;
+                if (ratio > filter!.maxStealRatioPercent) {
+                    return {
+                        ...base,
+                        ok: true,
+                        skipped: true,
+                        skipReason: 'steal_ratio_above_max',
+                        reason: `收偷比 ${formatPercent(ratio)}% > ${formatPercent(filter!.maxStealRatioPercent)}%（收获 ${formatCareerCount(career.harvest)} / 偷菜 ${formatCareerCount(career.steal)}）`,
+                        ...info,
+                        ...(notes.length ? { filterNote: notes.join('；') } : {}),
+                        enterOk: true,
+                        applyKeyPrefix,
+                        applySent: false,
+                    };
+                }
+            }
+        }
+        const extra: Partial<ManualAddItemResult> = { ...info, ...(notes.length ? { filterNote: notes.join('；') } : {}) };
         try {
             await sendApplyFriend(gid, applyKey);
-            return { ...base, ok: true, enterOk: true, applyKeyPrefix, applySent: true };
+            return { ...base, ...extra, ok: true, enterOk: true, applyKeyPrefix, applySent: true };
         } catch (error: any) {
-            return { ...base, ok: false, enterOk: true, applyKeyPrefix, applySent: true, ...describeError(error) };
+            const failed: ManualAddItemResult = { ...base, ...extra, ok: false, enterOk: true, applyKeyPrefix, applySent: true, ...describeError(error) };
+            if (isDailyApplyLimitResult(failed)) failed.dailyLimitReached = true;
+            return failed;
         }
     } finally {
         if (enterOk) {
@@ -478,17 +646,19 @@ async function enterAndApply(
     }
 }
 
-async function applyByGid(gid: number, base: ManualAddItemResult): Promise<ManualAddItemResult> {
+async function applyByGid(gid: number, base: ManualAddItemResult, filter?: ManualAddFilter | null, options: ManualAddOptions = {}): Promise<ManualAddItemResult> {
     return enterAndApply(
         gid,
         base,
         () => enterFriendFarm(gid),
         'Enter 成功但回包没有加好友凭证（apply_key），未发送申请',
+        filter,
+        options,
     );
 }
 
 /** 分享链接：Enter(reason=5, host_type=0, share_key) 取凭证 → ApplyFriend → Leave。不调用 ReportArkClick。 */
-async function applyByShareLink(parsed: ParsedLine, base: ManualAddItemResult): Promise<ManualAddItemResult> {
+async function applyByShareLink(parsed: ParsedLine, base: ManualAddItemResult, filter?: ManualAddFilter | null, options: ManualAddOptions = {}): Promise<ManualAddItemResult> {
     const gid = base.gid;
     return enterAndApply(
         gid,
@@ -501,10 +671,12 @@ async function applyByShareLink(parsed: ParsedLine, base: ManualAddItemResult): 
         parsed.shareKey
             ? '通过分享链接进入成功，但回包没有加好友凭证（apply_key），未发送申请'
             : '该分享链接没有 share_key，进入后回包没有加好友凭证（apply_key），未发送申请',
+        filter,
+        options,
     );
 }
 
-async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean): Promise<ManualAddItemResult> {
+async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean, filter?: ManualAddFilter | null, options: ManualAddOptions = {}): Promise<ManualAddItemResult> {
     const choice = chooseMethod(parsed, mode, wx);
     const gidText = parsed.pureGid || parsed.uid;
     const base: ManualAddItemResult = {
@@ -515,13 +687,13 @@ async function processItem(parsed: ParsedLine, mode: ManualAddMode, wx: boolean)
         gid: gidText ? Number(gidText) : 0,
     };
     if (choice.error) return { ...base, error: choice.error };
-    if (choice.inputType === 'share_link' && mode !== 'gid') return applyByShareLink(parsed, base);
-    return applyByGid(base.gid, base);
+    if (choice.inputType === 'share_link' && mode !== 'gid') return applyByShareLink(parsed, base, filter, options);
+    return applyByGid(base.gid, base, filter, options);
 }
 
 function logSummary(mode: ManualAddMode, summary: { total: number; okCount: number; failCount: number; skippedCount: number; results: ManualAddItemResult[] }): void {
     const detail = summary.results.map((r) => {
-        const state = r.skipped ? (r.skipReason === 'already_applied' ? '已申请过跳过' : '已是好友跳过') : (r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`);
+        const state = r.skipped ? (r.skipReason === 'already_applied' ? '已申请过跳过' : (r.skipReason === 'level_below_min' ? '等级不足跳过' : (r.skipReason === 'steal_ratio_above_max' ? '收偷比超限跳过' : '已是好友跳过'))) : (r.ok ? '成功' : `失败${r.errorCode ? `(${r.errorCode})` : ''}`);
         return `${r.gid || '-'}:${r.method || '未执行'}:${state}`;
     }).join('，');
     log('好友', `手动加好友（${mode}）：共 ${summary.total} 条，成功 ${summary.okCount}，跳过 ${summary.skippedCount}，失败 ${summary.failCount}${detail ? `；${detail}` : ''}`, {
@@ -545,6 +717,7 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
     const wx = isWxPlatform(options.platform ?? CONFIG.platform);
     const sleepFn = options.sleepFn || sleep;
     const ignoreApplied = resolveIgnoreApplied(payload, options);
+    const filter = resolveManualAddFilter(payload);
     const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
     const empty = { mode, platform: wx ? 'wx' : 'qq', ignoreApplied, appliedBeforeCount: 0, skippedAppliedGids: [] as number[], total: 0, okCount: 0, skippedCount: 0, failCount: 0, results: [] };
     if (rawLines.length === 0) {
@@ -575,6 +748,7 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
     const skippedAppliedGids: number[] = [];
     const results: ManualAddItemResult[] = [];
     let sentAny = false;
+    let dailyLimitReached = false;
     for (const parsed of items) {
         const gidText = parsed.pureGid || parsed.uid;
         const gid = gidText ? Number(gidText) : 0;
@@ -607,15 +781,23 @@ async function manualAddFriends(payload: any = {}, options: ManualAddOptions = {
         }
         // 只在真正处理（发出请求或校验失败）的条目之间间隔 2 秒；跳过的已有好友 / 已申请过的条目不等待
         if (sentAny) await sleepFn(ITEM_DELAY_MS);
-        const itemResult = withRawInput(await processItem(parsed, mode, wx), parsed);
+        const itemResult = withRawInput(await processItem(parsed, mode, wx, filter, options), parsed);
         rememberApplied(itemResult, options);
         results.push(itemResult);
         sentAny = true;
+        if (isDailyApplyLimitResult(itemResult)) {
+            dailyLimitReached = true;
+            break;
+        }
     }
     const skippedCount = results.filter(r => r.skipped).length;
     const okCount = results.filter(r => r.ok && !r.skipped).length;
     const failCount = results.filter(r => !r.ok).length;
     const summary = {
+        ...filter,
+        filteredCount: results.filter(r => r.skipReason === 'level_below_min' || r.skipReason === 'steal_ratio_above_max').length,
+        dailyLimitReached,
+        ...(dailyLimitReached ? { stopReason: DAILY_APPLY_LIMIT_STOP_REASON } : {}),
         ok: failCount === 0 && (okCount > 0 || skippedCount > 0),
         mode,
         platform: wx ? 'wx' : 'qq',
@@ -676,6 +858,18 @@ interface ManualAddJob {
     appliedBeforeCount: number;
     skippedAppliedGids: number[];
     invalidItems: InvalidItem[];
+    filterMinLevelEnabled: boolean;
+    minLevel: number;
+    filterMaxStealRatioEnabled: boolean;
+    maxStealRatioPercent: number;
+    /** 被等级 / 收偷比过滤跳过的条数 */
+    filteredCount: number;
+    /** 因今日申请上限（1005027）自动停止 */
+    dailyLimitReached: boolean;
+    /** 自动停止原因（仅 dailyLimitReached 时有值） */
+    stopReason: string;
+    /** 因上限自动停止而未处理的剩余条数 */
+    unprocessedCount: number;
 }
 
 interface JobOptions extends ManualAddOptions {
@@ -721,6 +915,11 @@ function snapshotJob(): any {
             appliedBeforeCount: 0,
             skippedAppliedGids: [],
             invalidItems: [],
+            ...resolveManualAddFilter({}),
+            filteredCount: 0,
+            dailyLimitReached: false,
+            stopReason: '',
+            unprocessedCount: 0,
             appliedRecordCount: currentAppliedRecordCount(),
         };
     }
@@ -786,7 +985,7 @@ function jobDelay(job: ManualAddJob, ms: number, sleepFn?: (ms: number) => Promi
     });
 }
 
-async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: boolean, delayMs: number, sleepFn?: (ms: number) => Promise<void>, options: ManualAddOptions = {}): Promise<void> {
+async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: boolean, delayMs: number, sleepFn?: (ms: number) => Promise<void>, options: ManualAddOptions = {}, filter?: ManualAddFilter | null): Promise<void> {
     try {
         for (let i = 0; i < pending.length; i++) {
             if (job.stopRequested) break;
@@ -797,7 +996,7 @@ async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: bool
             const item = pending[i];
             let result: ManualAddItemResult;
             try {
-                result = await processItem(item.parsed, job.mode, wx);
+                result = await processItem(item.parsed, job.mode, wx, filter, options);
             } catch (error: any) {
                 const choice = chooseMethod(item.parsed, job.mode, wx);
                 result = {
@@ -812,9 +1011,23 @@ async function runJobLoop(job: ManualAddJob, pending: PendingJobItem[], wx: bool
             rememberApplied(result, options);
             pushJobResult(job, withRawInput(result, item.parsed));
             job.processed++;
-            if (result.skipped) job.skippedCount++;
+            if (result.skipped) {
+                job.skippedCount++;
+                if (result.skipReason === 'level_below_min' || result.skipReason === 'steal_ratio_above_max') job.filteredCount++;
+            }
             else if (result.ok) job.okCount++;
             else job.failCount++;
+            if (isDailyApplyLimitResult(result) && i < pending.length) {
+                // 今日申请已达上限：当前条目不记入已申请记录（失败本就不记录），剩余条目不再执行
+                job.dailyLimitReached = true;
+                job.stopReason = DAILY_APPLY_LIMIT_STOP_REASON;
+                job.unprocessedCount = pending.length - (i + 1);
+                break;
+            }
+        }
+        if (job.dailyLimitReached) {
+            finishJob(job, '已达上限自动停止');
+            return;
         }
         if (job.stopRequested && job.processed < job.total) {
             job.stopped = true;
@@ -847,6 +1060,7 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
         const mode = normalizeMode(payload?.mode);
         const wx = isWxPlatform(options.platform ?? CONFIG.platform);
         const ignoreApplied = resolveIgnoreApplied(payload, options);
+        const filter = resolveManualAddFilter(payload);
         const rawLines = splitInputLines(payload?.lines ?? payload?.text ?? payload);
         if (rawLines.length === 0) {
             return { ok: false, code: 'INVALID_INPUT', error: '请输入或导入至少一行 GID 或分享链接', job: snapshotJob() };
@@ -923,6 +1137,11 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
             appliedBeforeCount: skippedAppliedGids.length,
             skippedAppliedGids,
             invalidItems: invalidItems.slice(0, 50),
+            ...filter,
+            filteredCount: 0,
+            dailyLimitReached: false,
+            stopReason: '',
+            unprocessedCount: 0,
         };
         currentJob = job;
 
@@ -937,7 +1156,7 @@ async function startManualAddFriendsJob(payload: any = {}, options: JobOptions =
         jobLogSummary(job, '已启动');
         // 脱离当前请求异步执行；runJobLoop 内部已兜底捕获异常
         setImmediate(() => {
-            void runJobLoop(job, pending, wx, delayMs, options.sleepFn, options).catch((error: any) => {
+            void runJobLoop(job, pending, wx, delayMs, options.sleepFn, options, filter).catch((error: any) => {
                 job.error = '后台任务异常：' + String(error?.message || error || '未知错误');
                 finishJob(job, '异常结束');
             });
@@ -1020,6 +1239,10 @@ module.exports = {
     clearAppliedGids: (accountId?: string, options?: ManualAddOptions) => appliedStore.clearAppliedGids(accountId, options || {}),
     getAppliedGidCount: (accountId?: string, options?: ManualAddOptions) => appliedStore.getAppliedGidCount(accountId, options || {}),
     resolveIgnoreApplied,
+    resolveManualAddFilter,
+    computeStealRatioPercent,
+    DAILY_APPLY_LIMIT_CODE,
+    DAILY_APPLY_LIMIT_STOP_REASON,
 };
 
 /** 清空当前账号的「已申请过」记录。 */

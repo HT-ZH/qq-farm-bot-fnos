@@ -177,6 +177,25 @@ const ranchFeedStages = [
   { label: '成长期 · 加速到生产期', value: 'to_production' },
   { label: '成熟期 · 距收获 10 分钟内', value: 'near_harvest' },
 ]
+// 收偷比上限改为百分比展示：底层仍保存 收获:偷菜（autoAcceptHarvestStealHarvest / Steal），读取时换算。
+// 8:1 → 12.5%；用户修改后按 1000 : round(百分比 × 10) 保存，如 50% → 1000:500。
+const autoAcceptStealRatioPercent = computed<number>({
+  get() {
+    const harvestPart = Number(settings.value.autoAcceptHarvestStealHarvest)
+    const stealPart = Number(settings.value.autoAcceptHarvestStealSteal)
+    if (!Number.isFinite(harvestPart) || harvestPart <= 0 || !Number.isFinite(stealPart) || stealPart < 0)
+      return 12.5
+    return Math.round((stealPart / harvestPart) * 1000) / 10
+  },
+  set(value) {
+    const raw = Number(value)
+    if (value === null || (value as unknown) === '' || !Number.isFinite(raw))
+      return
+    const percent = Math.round(Math.max(0, Math.min(1000, raw)) * 10) / 10
+    settings.value.autoAcceptHarvestStealHarvest = 1000
+    settings.value.autoAcceptHarvestStealSteal = Math.round(percent * 10)
+  },
+})
 </script>
 
 <template>
@@ -648,27 +667,18 @@ const ranchFeedStages = [
               <div class="flex flex-wrap items-end gap-3">
                 <BaseSwitch v-model="settings.autoAcceptHarvestStealEnabled" class="automation-setting-item" label="收偷比过滤" />
                 <BaseInput
-                  v-model.number="settings.autoAcceptHarvestStealHarvest"
-                  label="收获"
+                  v-model.number="autoAcceptStealRatioPercent"
+                  label="收偷比上限 (%)"
                   type="number"
                   min="0"
-                  max="9999"
-                  class="w-28"
-                  :disabled="!settings.autoAcceptHarvestStealEnabled"
-                />
-                <span class="pb-2 text-xs text-gray-500 dark:text-gray-400">:</span>
-                <BaseInput
-                  v-model.number="settings.autoAcceptHarvestStealSteal"
-                  label="偷菜"
-                  type="number"
-                  min="1"
-                  max="9999"
-                  class="w-28"
+                  max="1000"
+                  step="0.1"
+                  class="w-36"
                   :disabled="!settings.autoAcceptHarvestStealEnabled"
                 />
               </div>
               <p class="text-xs text-gray-500 dark:text-gray-400">
-                默认按 8:1 比较收获/偷菜数量，不合格的申请会直接拒绝。
+                按「偷菜 ÷ 收获 × 100%」计算，大于该百分比的申请会直接拒绝（例如 12.5% 等同于原来的 8:1，50% 表示偷菜不超过收获的一半）。
               </p>
             </template>
           </div>

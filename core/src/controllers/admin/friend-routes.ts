@@ -19,6 +19,15 @@ const {
 } = require('./middleware');
 
 /** 「忽略已申请过的好友」：缺省为 true；只有明确的 false / 'false' / 0 / '0' 才关闭。 */
+/** 手动加好友申请前过滤参数（可选，默认关闭）；只透传出现的字段，由工作进程规范化。 */
+function pickManualAddFilter(body: any): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const key of ['filterMinLevelEnabled', 'minLevel', 'filterMaxStealRatioEnabled', 'maxStealRatioPercent']) {
+        if (body && typeof body === 'object' && body[key] !== undefined) out[key] = body[key];
+    }
+    return out;
+}
+
 function parseIgnoreApplied(value: unknown): boolean {
     if (value === undefined || value === null || value === '') return true;
     if (value === false || value === 0) return false;
@@ -175,7 +184,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.manualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
+            const data = await ctx.provider.manualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied), ...pickManualAddFilter(body) });
             if (data && data.error && (!Array.isArray(data.results) || data.results.length === 0)) {
                 return res.status(400).json({ ok: false, error: data.error, data });
             }
@@ -200,7 +209,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.previewManualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
+            const data = await ctx.provider.previewManualAddFriends(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied), ...pickManualAddFilter(body) });
             if (data && data.ok === false) {
                 return res.status(400).json({ ok: false, error: data.error || '预览失败', data });
             }
@@ -225,7 +234,7 @@ function mountFriendRoutes(app: Application, ctx: AdminContext): void {
         const mode = typeof body.mode === 'string' ? body.mode : 'auto';
 
         try {
-            const data = await ctx.provider.startManualAddFriendsJob(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied) });
+            const data = await ctx.provider.startManualAddFriendsJob(id, { text, ...(lines ? { lines } : {}), mode, ignoreApplied: parseIgnoreApplied(body.ignoreApplied), ...pickManualAddFilter(body) });
             if (data && data.ok === false) {
                 const status = data.code === 'JOB_RUNNING' ? 409 : 400;
                 return res.status(status).json({ ok: false, error: data.error || '启动后台加好友任务失败', code: data.code, data: data.job });

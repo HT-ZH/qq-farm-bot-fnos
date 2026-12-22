@@ -51,11 +51,12 @@ test('分组：经验与资产一组、库存一组；没有记录的一边不�
   assert.deepEqual(o.todayDeltaGroups(null, 'farm'), [])
 })
 
-test('首页今日收益统计与运行日志今日农场 / 今日牧场都显示增减', () => {
+test('首页今日收益统计显示增减；运行日志不再重复显示今日农场 / 今日牧场增减', () => {
   const dash = readFileSync(new URL('../src/views/Dashboard.vue', import.meta.url), 'utf8')
   const log = readFileSync(new URL('../src/components/RunLogCard.vue', import.meta.url), 'utf8')
   assert.match(dash, /deltaGroups\(g\.space\)/)
   assert.match(dash, /todayDelta\.value = data\.data\?\.todayDelta/)
-  assert.match(log, /farmDeltaGroups/)
-  assert.match(log, /ranchDeltaGroups/)
+  assert.doesNotMatch(log, /farmDeltaGroups/)
+  assert.doesNotMatch(log, /ranchDeltaGroups/)
+  assert.match(dash, /操作统计/)
 })

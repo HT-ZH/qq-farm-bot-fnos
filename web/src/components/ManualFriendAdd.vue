@@ -25,6 +25,14 @@ interface ItemResult {
   errorMessage?: string
   skipped?: boolean
   skipReason?: string
+  /** 被等级 / 收偷比过滤跳过时的原因说明 */
+  reason?: string
+  level?: number
+  harvestCount?: number
+  stealCount?: number
+  stealRatioPercent?: number
+  filterNote?: string
+  dailyLimitReached?: boolean
   /** 仅失败条目：用户输入的原始行 */
   rawInput?: string
   /** Enter 成功但回包没有 apply_key 时的非敏感回包状态 */
@@ -98,6 +106,14 @@ interface JobStatus {
   skippedAppliedGids?: number[]
   appliedRecordCount?: number
   invalidItems?: InvalidItem[]
+  filterMinLevelEnabled?: boolean
+  minLevel?: number
+  filterMaxStealRatioEnabled?: boolean
+  maxStealRatioPercent?: number
+  filteredCount?: number
+  dailyLimitReached?: boolean
+  stopReason?: string
+  unprocessedCount?: number
 }
 
 const props = defineProps<{ disabled?: boolean }>()
@@ -115,6 +131,22 @@ const fileInput = ref<HTMLInputElement | null>(null)
 
 // 「忽略已申请过的好友」：默认开启，可随时取消
 const ignoreApplied = ref(true)
+// 申请前过滤：两个开关相互独立，默认关闭（忽略等级 / 忽略收偷比）
+const filterMinLevelEnabled = ref(false)
+const minLevel = ref<number>(40)
+const filterMaxStealRatioEnabled = ref(false)
+const maxStealRatioPercent = ref<number>(50)
+
+function filterPayload() {
+  const lvl = Number(minLevel.value)
+  const ratio = Number(maxStealRatioPercent.value)
+  return {
+    filterMinLevelEnabled: filterMinLevelEnabled.value,
+    minLevel: Number.isFinite(lvl) && lvl >= 0 ? lvl : 40,
+    filterMaxStealRatioEnabled: filterMaxStealRatioEnabled.value,
+    maxStealRatioPercent: Number.isFinite(ratio) && ratio >= 0 ? ratio : 50,
+  }
+}
 // 当前账号已记录的「申请过的 GID」数量
 const appliedRecordCount = ref(0)
 const clearing = ref(false)
@@ -246,8 +278,14 @@ function methodLabel(method: string, inputType?: string) {
 
 function detailText(r: ItemResult) {
   const parts: string[] = []
-  if (r.skipped)
-    parts.push(r.skipReason === 'already_applied' ? '已申请过，已跳过' : '已是好友，已跳过')
+  if (r.skipped) {
+    if (r.skipReason === 'level_below_min' || r.skipReason === 'steal_ratio_above_max')
+      parts.push(`条件过滤跳过，未发送申请：${r.reason || (r.skipReason === 'level_below_min' ? '等级不足' : '收偷比超限')}`)
+    else
+      parts.push(r.skipReason === 'already_applied' ? '已申请过，已跳过' : '已是好友，已跳过')
+  }
+  if (r.filterNote)
+    parts.push(r.filterNote)
   if (r.method === 'ApplyFriend' && !r.skipped) {
     if (r.enterOk === false)
       parts.push('Enter 失败')
@@ -357,7 +395,13 @@ function fillFailedRawInputs() {
   infoText.value = `已把 ${lines.length} 条失败的原始信息填回输入框，可核对后重新检测或发送`
 }
 
+function isFiltered(r: ItemResult) {
+  return !!r.skipped && (r.skipReason === 'level_below_min' || r.skipReason === 'steal_ratio_above_max')
+}
+
 function resultState(r: ItemResult) {
+  if (isFiltered(r))
+    return '过滤跳过'
   if (r.skipped)
     return '跳过'
   return r.ok ? '成功' : '失败'
@@ -379,6 +423,8 @@ const jobStateText = computed(() => {
     return j.stopRequested ? '正在停止…' : '后台发送中…'
   if (j.error)
     return '异常结束'
+  if (j.dailyLimitReached)
+    return '已自动停止（今日申请已达上限）'
   if (j.stopped)
     return '已停止'
   if (j.done)
@@ -500,7 +546,7 @@ async function startSend() {
   starting.value = true
   statusSeq++
   try {
-    const res = await api.post('/api/friends/manual-add/start', { text: text.value, mode: mode.value, ignoreApplied: ignoreApplied.value }, {
+    const res = await api.post('/api/friends/manual-add/start', { text: text.value, mode: mode.value, ignoreApplied: ignoreApplied.value, ...filterPayload() }, {
       ...accountHeaders(),
       timeout: 70000,
     })
@@ -804,7 +850,7 @@ async function copyCommand(cmd: string) {
     <div class="manual-friend-add__row">
       <label class="manual-friend-add__mode">
         方式
-        <select v-model="mode" :disabled="previewing || starting || props.disabled">
+        <select v-model="mode" :disabled="busy || props.disabled">
           <option value="auto">自动识别</option>
           <option value="share_link">分享链接 (share_key + ApplyFriend)</option>
           <option value="gid">按 GID 申请 (ApplyFriend)</option>
@@ -815,7 +861,7 @@ async function copyCommand(cmd: string) {
           v-model="ignoreApplied"
           type="checkbox"
           role="switch"
-          :disabled="previewing || starting || props.disabled"
+          :disabled="busy || props.disabled"
         >
         忽略已申请过的好友
       </label>
@@ -846,6 +892,47 @@ async function copyCommand(cmd: string) {
       >
         {{ job?.stopRequested ? '正在停止…' : '停止' }}
       </BaseButton>
+    </div>
+    <div class="manual-friend-add__row manual-friend-add__filters">
+      <label class="manual-friend-add__toggle" title="开启后，对方等级低于所填等级时不发送好友申请；关闭即忽略等级">
+        <input
+          v-model="filterMinLevelEnabled"
+          type="checkbox"
+          role="switch"
+          :disabled="busy || props.disabled"
+        >
+        限制最低等级
+      </label>
+      <label class="manual-friend-add__number">
+        <input
+          v-model.number="minLevel"
+          type="number"
+          min="1"
+          step="1"
+          :disabled="!filterMinLevelEnabled || busy || props.disabled"
+        >
+        级以下不加
+      </label>
+      <label class="manual-friend-add__toggle" title="开启后，对方收偷比高于所填百分比时不发送好友申请；关闭即忽略收偷比">
+        <input
+          v-model="filterMaxStealRatioEnabled"
+          type="checkbox"
+          role="switch"
+          :disabled="busy || props.disabled"
+        >
+        限制最大收偷比
+      </label>
+      <label class="manual-friend-add__number">
+        <input
+          v-model.number="maxStealRatioPercent"
+          type="number"
+          min="0"
+          step="1"
+          :disabled="!filterMaxStealRatioEnabled || busy || props.disabled"
+        >
+        % 以上不加
+      </label>
+      <span class="manual-friend-add__detail">收偷比 = 偷菜 ÷ 收获 × 100%（按生涯收获 / 生涯偷菜计算）；拉不到生涯数据时忽略收偷比限制并继续申请；被过滤跳过的不会记入已申请记录</span>
     </div>
     <div class="manual-friend-add__row manual-friend-add__history">
       <span class="manual-friend-add__detail">已记录 {{ appliedRecordCount }} 个申请过的 GID</span>
@@ -934,13 +1021,31 @@ async function copyCommand(cmd: string) {
         </template> · 待发送 {{ job.total }} 条
       </p>
       <p class="manual-friend-add__result">
-        已处理 {{ job.processed }} / {{ job.total }}，成功 {{ job.okCount }}，失败 {{ job.failCount }}，{{ jobStateText }}
+        已处理 {{ job.processed }} / {{ job.total }}，成功 {{ job.okCount }}，失败 {{ job.failCount }}<template v-if="job.filteredCount">
+          ，条件过滤跳过 {{ job.filteredCount }}
+        </template>，{{ jobStateText }}
         <span v-if="job.startedAt" class="manual-friend-add__detail">
           （开始 {{ formatTime(job.startedAt) }}<template v-if="job.finishedAt">，结束 {{ formatTime(job.finishedAt) }}</template>）
         </span>
       </p>
       <p v-if="job.error" class="manual-friend-add__result is-error">
         {{ job.error }}
+      </p>
+      <p v-if="job.dailyLimitReached" class="manual-friend-add__result is-error">
+        {{ job.stopReason || '今日发出的好友申请已达上限（错误码 1005027），已自动停止剩余任务' }}<template v-if="job.unprocessedCount">
+          ；剩余 {{ job.unprocessedCount }} 条未处理，未记入已申请记录，明天可直接重新发送
+        </template><template v-else>
+          ；触发上限的这条未记入已申请记录，明天可直接重新发送
+        </template>
+      </p>
+      <p v-if="job.filterMinLevelEnabled || job.filterMaxStealRatioEnabled" class="manual-friend-add__result manual-friend-add__detail">
+        申请前过滤：<template v-if="job.filterMinLevelEnabled">
+          最低等级 {{ job.minLevel }} 级
+        </template><template v-if="job.filterMinLevelEnabled && job.filterMaxStealRatioEnabled">
+          ·
+        </template><template v-if="job.filterMaxStealRatioEnabled">
+          最大收偷比 {{ job.maxStealRatioPercent }}%
+        </template>
       </p>
       <p v-if="job.resultsTruncated" class="manual-friend-add__result manual-friend-add__detail">
         结果较多，仅显示最近的部分条目。
@@ -996,6 +1101,19 @@ async function copyCommand(cmd: string) {
 </template>
 
 <style scoped>
+.manual-friend-add__number {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.manual-friend-add__number input {
+  width: 64px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
 .manual-friend-add__job-toolbar {
   display: flex;
   flex-wrap: wrap;

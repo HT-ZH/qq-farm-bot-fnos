@@ -65,3 +65,23 @@ test('手动加好友：「清空之前的申请记录」常驻显示，无记�
   assert.match(fn, /setTimeout\(\(\) => \{\s*clearConfirming\.value = false\s*\}, 5000\)/)
   assert.match(fn, /api\.post\('\/api\/friends\/manual-add\/clear-applied', \{\}, accountHeaders\(\)\)/)
 })
+
+test('手动加好友：申请前等级 / 收偷比过滤开关与输入框，运行中锁定', () => {
+  assert.match(source, /const filterMinLevelEnabled = ref\(false\)/)
+  assert.match(source, /const filterMaxStealRatioEnabled = ref\(false\)/)
+  assert.match(source, /限制最低等级/)
+  assert.match(source, /限制最大收偷比/)
+  assert.match(source, /收偷比 = 偷菜 ÷ 收获 × 100%/)
+  assert.match(source, /:disabled="!filterMinLevelEnabled \|\| busy \|\| props\.disabled"/)
+  assert.match(source, /:disabled="!filterMaxStealRatioEnabled \|\| busy \|\| props\.disabled"/)
+  const starts = source.match(/\.\.\.filterPayload\(\)/g) || []
+  assert.equal(starts.length, 1, '开始发送时提交过滤参数')
+})
+
+test('手动加好友：条件过滤跳过与今日上限自动停止的展示', () => {
+  assert.match(source, /条件过滤跳过，未发送申请/)
+  assert.match(source, /条件过滤跳过 \{\{ job\.filteredCount \}\}/)
+  assert.match(source, /已自动停止（今日申请已达上限）/)
+  assert.match(source, /job\.dailyLimitReached/)
+  assert.match(source, /今日发出的好友申请已达上限（错误码 1005027），已自动停止剩余任务/)
+})
